@@ -37,6 +37,7 @@ import (
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/capacityreservation"
+	"github.com/aws/karpenter-provider-aws/pkg/providers/ebspricing"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/placementgroup"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/pricing"
 )
@@ -48,6 +49,10 @@ type Provider interface {
 // OfferingResolver is called during InjectOfferings to append additional offerings
 // to each instance type. Resolvers are called in registration order, each receiving
 // the offerings produced by the previous step.
+//
+// Offering prices include the hourly price of the instance type's EBS volumes. Resolvers that derive offerings from
+// the offerings they receive carry it through with the price; resolvers that set their own price should add
+// ResolveContext.BlockDeviceMappingsPrice.
 type OfferingResolver interface {
 	ResolveOfferings(ctx context.Context, it *cloudprovider.InstanceType, offerings cloudprovider.Offerings, instanceTypeInfo ec2types.InstanceTypeInfo, nodeClass NodeClass, allZones sets.Set[string], shiftedZones sets.Set[string], pg *placementgroup.PlacementGroup, rc *ResolveContext) cloudprovider.Offerings
 }
@@ -58,6 +63,22 @@ type OfferingResolver interface {
 type ResolveContext struct {
 	ZoneInfo        []v1.ZoneInfo    // NodeClass zonal information
 	cacheKeyBuilder *cacheKeyBuilder // pre-computed NodeClass cache key components
+
+	ebsPricingProvider ebspricing.Provider
+	volumes            map[string][]ebspricing.Volume
+}
+
+// BlockDeviceMappingsPrice returns the hourly price of the EBS volumes an instance of the given type is launched with.
+// It's added to each offering's price so that offerings reflect the total cost of a node. Volume types without known
+// pricing aren't priced.
+func (rc *ResolveContext) BlockDeviceMappingsPrice(it *cloudprovider.InstanceType) float64 {
+	var total float64
+	for _, volume := range rc.volumes[it.Name] {
+		if price, ok := rc.ebsPricingProvider.VolumePrice(volume.Type, volume.SizeGiB, volume.IOPS, volume.Throughput); ok {
+			total += price
+		}
+	}
+	return total
 }
 
 type NodeClass interface {
@@ -74,6 +95,7 @@ type NodeClass interface {
 
 type DefaultProvider struct {
 	pricingProvider                pricing.Provider
+	ebsPricingProvider             ebspricing.Provider
 	capacityReservationProvider    capacityreservation.Provider
 	zonalshiftProvider             arczonalshiftProvider.Provider
 	placementGroupProvider         placementgroup.Provider
@@ -89,6 +111,7 @@ type DefaultProvider struct {
 
 func NewDefaultProvider(
 	pricingProvider pricing.Provider,
+	ebsPricingProvider ebspricing.Provider,
 	capacityReservationProvider capacityreservation.Provider,
 	placementGroupProvider placementgroup.Provider,
 	unavailableOfferingsCache *awscache.UnavailableOfferings,
@@ -99,6 +122,7 @@ func NewDefaultProvider(
 ) *DefaultProvider {
 	p := &DefaultProvider{
 		pricingProvider:             pricingProvider,
+		ebsPricingProvider:          ebsPricingProvider,
 		capacityReservationProvider: capacityReservationProvider,
 		placementGroupProvider:      placementGroupProvider,
 		unavailableOfferings:        unavailableOfferingsCache,
@@ -137,6 +161,7 @@ func (p *DefaultProvider) RegisterResolver(r OfferingResolver) {
 func (p *DefaultProvider) InjectOfferings(
 	ctx context.Context,
 	instanceTypes []*cloudprovider.InstanceType,
+	volumes map[string][]ebspricing.Volume,
 	instanceTypeInfo map[ec2types.InstanceType]ec2types.InstanceTypeInfo,
 	nodeClass NodeClass,
 	allZones sets.Set[string],
@@ -151,8 +176,10 @@ func (p *DefaultProvider) InjectOfferings(
 
 	zoneInfo := nodeClass.ZoneInfo()
 	rc := &ResolveContext{
-		ZoneInfo:        zoneInfo,
-		cacheKeyBuilder: newCacheKeyBuilder(nodeClass, zoneInfo, shiftedZones, pg),
+		ZoneInfo:           zoneInfo,
+		cacheKeyBuilder:    newCacheKeyBuilder(nodeClass, zoneInfo, shiftedZones, pg),
+		ebsPricingProvider: p.ebsPricingProvider,
+		volumes:            volumes,
 	}
 
 	for _, it := range instanceTypes {

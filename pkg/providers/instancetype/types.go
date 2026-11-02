@@ -37,6 +37,7 @@ import (
 	kubeletcel "github.com/aws/karpenter-provider-aws/pkg/cel"
 	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/amifamily"
+	"github.com/aws/karpenter-provider-aws/pkg/providers/ebspricing"
 
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
@@ -67,7 +68,14 @@ type Resolver interface {
 	// can't be evaluated - since it usually means the NodeClass is misconfigured rather than that one instance
 	// type is unusable. To decline to offer an instance type without failing the listing, return a nil
 	// InstanceType and a nil error; List skips it and Get reports a failed lookup.
-	Resolve(ctx context.Context, info ec2types.InstanceTypeInfo, zones []string, nodeClass NodeClass, parsedKubelet *v1.ParsedKubeletConfig) (*cloudprovider.InstanceType, error)
+	Resolve(ctx context.Context, info ec2types.InstanceTypeInfo, zones []string, nodeClass NodeClass, parsedKubelet *v1.ParsedKubeletConfig) (*ResolvedInstanceType, error)
+}
+
+// ResolvedInstanceType is an InstanceType along with the EBS volumes an instance of that type is launched with. The
+// volumes are resolved once, with the instance type, and priced into each of its offerings.
+type ResolvedInstanceType struct {
+	*cloudprovider.InstanceType
+	Volumes []ebspricing.Volume
 }
 
 type DefaultResolver struct {
@@ -99,7 +107,7 @@ func (d *DefaultResolver) CacheKey(nodeClass NodeClass) string {
 	)
 }
 
-func (d *DefaultResolver) Resolve(ctx context.Context, info ec2types.InstanceTypeInfo, zones []string, nodeClass NodeClass, parsed *v1.ParsedKubeletConfig) (*cloudprovider.InstanceType, error) {
+func (d *DefaultResolver) Resolve(ctx context.Context, info ec2types.InstanceTypeInfo, zones []string, nodeClass NodeClass, parsed *v1.ParsedKubeletConfig) (*ResolvedInstanceType, error) {
 	// !!! Important !!!
 	// Any changes to the values passed into the NewInstanceType method will require making updates to the cache key
 	// so that Karpenter is able to cache the set of InstanceTypes based on values that alter the set of instance types
@@ -144,26 +152,54 @@ func (d *DefaultResolver) Resolve(ctx context.Context, info ec2types.InstanceTyp
 			fmt.Errorf("resolving blockDeviceMappings, %w", err),
 			"instance-type", info.InstanceType)
 	}
-	return NewInstanceType(
-		ctx,
-		info,
-		d.region,
-		zones,
-		nodeClass.ZoneInfo(),
-		blockDeviceMappings,
-		nodeClass.InstanceStorePolicy(),
-		nodeClass.NetworkInterfaces(),
-		maxPods,
-		parsed.PodsPerCore,
-		kubeReserved,
-		systemReserved,
-		parsed.EvictionHard,
-		parsed.EvictionSoft,
-		nodeClass.AMIFamily(),
-		lo.Filter(nodeClass.CapacityReservations(), func(cr v1.CapacityReservation, _ int) bool {
-			return cr.InstanceType == string(info.InstanceType)
-		}),
-	), nil
+	return &ResolvedInstanceType{
+		InstanceType: NewInstanceType(
+			ctx,
+			info,
+			d.region,
+			zones,
+			nodeClass.ZoneInfo(),
+			blockDeviceMappings,
+			nodeClass.InstanceStorePolicy(),
+			nodeClass.NetworkInterfaces(),
+			maxPods,
+			parsed.PodsPerCore,
+			kubeReserved,
+			systemReserved,
+			parsed.EvictionHard,
+			parsed.EvictionSoft,
+			nodeClass.AMIFamily(),
+			lo.Filter(nodeClass.CapacityReservations(), func(cr v1.CapacityReservation, _ int) bool {
+				return cr.InstanceType == string(info.InstanceType)
+			}),
+		),
+		Volumes: launchedVolumes(amiFamily, blockDeviceMappings),
+	}, nil
+}
+
+// launchedVolumes returns the EBS volumes an instance is launched with, given its resolved block device mappings,
+// falling back to the AMI family's default mappings when there are none. Volumes without a volume type and size
+// (e.g. those defined by a snapshot, or sized by an expression that isn't enabled) can't be priced and are omitted.
+func launchedVolumes(amiFamily amifamily.AMIFamily, blockDeviceMappings []*v1.BlockDeviceMapping) []ebspricing.Volume {
+	if len(blockDeviceMappings) == 0 {
+		blockDeviceMappings = amiFamily.DefaultBlockDeviceMappings()
+	}
+	return lo.FilterMap(blockDeviceMappings, func(bdm *v1.BlockDeviceMapping, _ int) (ebspricing.Volume, bool) {
+		if bdm == nil || bdm.EBS == nil || bdm.EBS.VolumeType == nil || bdm.EBS.VolumeSize == nil {
+			return ebspricing.Volume{}, false
+		}
+		size, err := resource.ParseQuantity(*bdm.EBS.VolumeSize)
+		if err != nil {
+			return ebspricing.Volume{}, false
+		}
+		return ebspricing.Volume{
+			Type: *bdm.EBS.VolumeType,
+			// Volumes are launched with their size rounded up to the nearest GiB
+			SizeGiB:    int64(math.Ceil(size.AsApproximateFloat64() / math.Pow(2, 30))),
+			IOPS:       lo.FromPtr(bdm.EBS.IOPS),
+			Throughput: lo.FromPtr(bdm.EBS.Throughput),
+		}, true
+	})
 }
 
 // evaluateResourceExpressions validates the kubeReserved and systemReserved CEL expressions for the given

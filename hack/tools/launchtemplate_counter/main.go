@@ -39,6 +39,7 @@ import (
 	"github.com/aws/karpenter-provider-aws/pkg/providers/amifamily"
 	kubeletcel "github.com/aws/karpenter-provider-aws/pkg/cel"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/instancetype"
+	"github.com/aws/karpenter-provider-aws/pkg/providers/ebspricing"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/pricing"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/subnet"
 	"github.com/aws/karpenter-provider-aws/pkg/test"
@@ -72,6 +73,7 @@ func main() {
 			cfg.Region,
 			true,
 		),
+		ebspricing.NewDefaultProvider(pricing.NewAPI(cfg), cfg.Region, true),
 		nil,
 		nil,
 		awscache.NewUnavailableOfferings(),
