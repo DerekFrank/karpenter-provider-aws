@@ -80,6 +80,10 @@ func (r *ReservedCapacityResolver) ResolveOfferings(
 			// users to utilize the instances they're already paying for.
 			price = odPrice / 10_000_000.0
 		}
+		// The reservation doesn't cover the instance's EBS volumes, so they're priced in full. Within a NodeClass the volumes
+		// cost the same for reserved, on-demand, and spot offerings of an instance type, so reserved offerings still win;
+		// across NodeClasses, a reserved instance with expensive volumes isn't treated as free.
+		price += rc.BlockDeviceMappingsPrice(it)
 		isZonalShifted := false
 		zonalInfo, zoneFound := lo.Find(zoneInfo, func(i v1.ZoneInfo) bool {
 			return i.Zone == reservation.AvailabilityZone

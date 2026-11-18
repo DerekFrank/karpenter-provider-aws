@@ -30,6 +30,7 @@ import (
 	kubeletcel "github.com/aws/karpenter-provider-aws/pkg/cel"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/amifamily"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/capacityreservation"
+	"github.com/aws/karpenter-provider-aws/pkg/providers/ebspricing"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/instancetype/compatibility"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/instancetype/offering"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/placementgroup"
@@ -60,6 +61,13 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 )
+
+// instanceTypesCacheEntry is what the instance types cache holds for a NodeClass: the resolved instance types, and the
+// EBS volumes each one is launched with, keyed by instance type name, for pricing offerings.
+type instanceTypesCacheEntry struct {
+	instanceTypes []*cloudprovider.InstanceType
+	volumes       map[string][]ebspricing.Volume
+}
 
 // ErrInstanceTypesNotHydrated is returned when the instance-type cache is empty.
 var ErrInstanceTypesNotHydrated = errors.New("no instance types found")
@@ -130,6 +138,7 @@ func NewDefaultProvider(
 	ec2api sdk.EC2API,
 	subnetProvider subnet.Provider,
 	pricingProvider pricing.Provider,
+	ebsPricingProvider ebspricing.Provider,
 	capacityReservationProvider capacityreservation.Provider,
 	placementGroupProvider placementgroup.Provider,
 	unavailableOfferingsCache *awscache.UnavailableOfferings,
@@ -152,6 +161,7 @@ func NewDefaultProvider(
 		celEnv:                  celEnv,
 		offeringProvider: offering.NewDefaultProvider(
 			pricingProvider,
+			ebsPricingProvider,
 			capacityReservationProvider,
 			placementGroupProvider,
 			unavailableOfferingsCache,
@@ -182,11 +192,9 @@ func (p *DefaultProvider) List(ctx context.Context, nodeClass NodeClass) ([]*clo
 	}
 
 	key := p.cacheKey(nodeClass)
-	var instanceTypes []*cloudprovider.InstanceType
+	var entry *instanceTypesCacheEntry
 	if item, ok := p.instanceTypesCache.Get(key); ok {
-		// Ensure what's returned from this function is a shallow-copy of the slice (not a deep-copy of the data itself)
-		// so that modifications to the ordering of the data don't affect the original
-		instanceTypes = item.([]*cloudprovider.InstanceType)
+		entry = item.(*instanceTypesCacheEntry)
 	} else {
 		item, err, _ := p.instanceTypesGroup.Do(key, func() (any, error) {
 			// Another caller may have populated the cache while we were waiting to start the build
@@ -194,17 +202,17 @@ func (p *DefaultProvider) List(ctx context.Context, nodeClass NodeClass) ([]*clo
 				return item, nil
 			}
 			// The build runs on behalf of every caller sharing this key, so it shouldn't be canceled with the first one
-			its, err := p.buildInstanceTypes(context.WithoutCancel(ctx), nodeClass)
+			built, err := p.buildInstanceTypes(context.WithoutCancel(ctx), nodeClass)
 			if err != nil {
 				return nil, err
 			}
-			p.instanceTypesCache.SetDefault(key, its)
-			return its, nil
+			p.instanceTypesCache.SetDefault(key, built)
+			return built, nil
 		})
 		if err != nil {
 			return nil, err
 		}
-		instanceTypes = item.([]*cloudprovider.InstanceType)
+		entry = item.(*instanceTypesCacheEntry)
 	}
 	// Offerings aren't cached along with the rest of the instance type info because reserved offerings need to have up to
 	// date capacity information. Rather than incurring a cache miss each time an instance is launched into a reserved
@@ -212,7 +220,8 @@ func (p *DefaultProvider) List(ctx context.Context, nodeClass NodeClass) ([]*clo
 	// spot offerings are still cached - only reserved offerings are generated each time.
 	return p.offeringProvider.InjectOfferings(
 		ctx,
-		instanceTypes,
+		entry.instanceTypes,
+		entry.volumes,
 		p.instanceTypesInfo,
 		nodeClass,
 		p.allZones,
@@ -221,7 +230,7 @@ func (p *DefaultProvider) List(ctx context.Context, nodeClass NodeClass) ([]*clo
 
 // buildInstanceTypes resolves every known instance type for the NodeClass. Callers must hold the instance type info
 // and offerings read locks.
-func (p *DefaultProvider) buildInstanceTypes(ctx context.Context, nodeClass NodeClass) ([]*cloudprovider.InstanceType, error) {
+func (p *DefaultProvider) buildInstanceTypes(ctx context.Context, nodeClass NodeClass) (*instanceTypesCacheEntry, error) {
 	parsedKubelet, err := parseKubeletConfig(nodeClass)
 	if err != nil {
 		return nil, err
@@ -229,7 +238,10 @@ func (p *DefaultProvider) buildInstanceTypes(ctx context.Context, nodeClass Node
 	// Return resolution failure (e.g. a kubelet CEL expression that can't be evaluated for this instance type),
 	// but skip the instance types the resolver excluded - those are a deliberate choice not to offer an
 	// instance type, not a failure to resolve one.
-	instanceTypes := make([]*cloudprovider.InstanceType, 0, len(p.instanceTypesInfo))
+	entry := &instanceTypesCacheEntry{
+		instanceTypes: make([]*cloudprovider.InstanceType, 0, len(p.instanceTypesInfo)),
+		volumes:       make(map[string][]ebspricing.Volume, len(p.instanceTypesInfo)),
+	}
 	for name := range p.instanceTypesInfo {
 		it, err := p.get(ctx, nodeClass, name, parsedKubelet)
 		if err != nil {
@@ -239,9 +251,10 @@ func (p *DefaultProvider) buildInstanceTypes(ctx context.Context, nodeClass Node
 		if it == nil {
 			continue
 		}
-		instanceTypes = append(instanceTypes, it)
+		entry.instanceTypes = append(entry.instanceTypes, it.InstanceType)
+		entry.volumes[it.Name] = it.Volumes
 	}
-	return instanceTypes, nil
+	return entry, nil
 }
 
 func (p *DefaultProvider) Get(ctx context.Context, nodeClass NodeClass, name ec2types.InstanceType) (*cloudprovider.InstanceType, error) {
@@ -260,28 +273,32 @@ func (p *DefaultProvider) Get(ctx context.Context, nodeClass NodeClass, name ec2
 		return nil, fmt.Errorf("no subnets found")
 	}
 	var instanceType *cloudprovider.InstanceType
+	var volumes []ebspricing.Volume
 	if item, ok := p.instanceTypesCache.Get(p.cacheKey(nodeClass)); ok {
-		instanceType, _ = lo.Find(item.([]*cloudprovider.InstanceType), func(i *cloudprovider.InstanceType) bool {
+		entry := item.(*instanceTypesCacheEntry)
+		instanceType, _ = lo.Find(entry.instanceTypes, func(i *cloudprovider.InstanceType) bool {
 			return ec2types.InstanceType(i.Name) == name
 		})
+		volumes = entry.volumes[string(name)]
 	}
 	if instanceType == nil {
 		parsedKubelet, err := parseKubeletConfig(nodeClass)
 		if err != nil {
 			return nil, err
 		}
-		instanceType, err = p.get(ctx, nodeClass, name, parsedKubelet)
+		resolved, err := p.get(ctx, nodeClass, name, parsedKubelet)
 		if err != nil {
 			return nil, err
 		}
 		// The Resolver declined to offer this instance type. Get looks up one named instance type and its
 		// callers dereference the result, so "not offered" is reported as a failed lookup rather than passed
 		// back as a nil instance type.
-		if instanceType == nil {
+		if resolved == nil {
 			return nil, fmt.Errorf("failed to generate instance type %s", name)
 		}
+		instanceType, volumes = resolved.InstanceType, resolved.Volumes
 	}
-	return p.offeringProvider.InjectOfferings(ctx, []*cloudprovider.InstanceType{instanceType}, p.instanceTypesInfo, nodeClass, p.allZones)[0], nil
+	return p.offeringProvider.InjectOfferings(ctx, []*cloudprovider.InstanceType{instanceType}, map[string][]ebspricing.Volume{instanceType.Name: volumes}, p.instanceTypesInfo, nodeClass, p.allZones)[0], nil
 }
 
 // parseKubeletConfig decodes the NodeClass' kubelet config, failing rather than falling back to empty
@@ -300,7 +317,7 @@ func parseKubeletConfig(nodeClass NodeClass) (*v1.ParsedKubeletConfig, error) {
 	return parsed, nil
 }
 
-func (p *DefaultProvider) get(ctx context.Context, nodeClass NodeClass, name ec2types.InstanceType, parsedKubelet *v1.ParsedKubeletConfig) (*cloudprovider.InstanceType, error) {
+func (p *DefaultProvider) get(ctx context.Context, nodeClass NodeClass, name ec2types.InstanceType, parsedKubelet *v1.ParsedKubeletConfig) (*ResolvedInstanceType, error) {
 	info, ok := p.instanceTypesInfo[name]
 	if !ok {
 		return nil, fmt.Errorf("instance type %s not found in cache", name)
