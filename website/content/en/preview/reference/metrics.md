@@ -85,13 +85,6 @@ Seconds remaining in the current drift replacement back-off window for a NodePoo
 - Dimensions:
   - `nodepool` — The name of the NodePool that owns the resource.
 
-### `karpenter_nodepools_cost_tracker_errors_total`
-Number of errors encountered during cost tracking operations. Labeled by nodepool.
-- Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
-- Stability Level: ALPHA
-- Dimensions:
-  - `nodepool` — The name of the NodePool that owns the resource.
-
 ### `karpenter_nodepools_cost_total`
 Total cost of the nodepool from Karpenter's perspective. Units are determined by the cloud provider. Not an authoritative source for billing. Includes modifications due to NodeOverlays
 - Type: [Gauge](https://prometheus.io/docs/concepts/metric_types/#gauge)
@@ -1126,6 +1119,59 @@ Current count of nodes in cluster state
 - Type: [Gauge](https://prometheus.io/docs/concepts/metric_types/#gauge)
 - Stability Level: STABLE
 
+### `karpenter_cluster_state_intent_retries_total`
+Number of times a conditional intent write was read and written again after a conflict. Labeled by store and field.
+- Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
+- Stability Level: ALPHA
+- Dimensions:
+  - `store` — The cluster state store whose entry the intent field is on.
+    - `nodeclaim` — The NodeClaims: their nodes' deletion marks and buffer pod counts.
+    - `nodepool` — The NodePools: their recorded launch outcomes and drift back-off.
+    - `pod` — The pods: what the provisioner decided as it scheduled each.
+    - `nodeclass` — The NodeClasses: the generations whose instance types the feed last attempted and published, and the published generation the NodeOverlays were matched against.
+  - `field` — The intent field the write wrote.
+    - `deletion` — A NodeClaim's deletion mark, which the disruption queue holds while a command disrupts its node.
+    - `nomination` — A NodeClaim's nomination for a pending pod in a recent scheduling pass, until it lapses.
+    - `buffer_pods` — The CapacityBuffer pods the provisioner's last scheduling pass placed on a NodeClaim's node.
+    - `registration` — A NodePool's recent launch outcomes, which the NodeClaim lifecycle controller records.
+    - `drift_backoff` — A NodePool's drift replacement back-off level, which disruption escalates and resets.
+    - `drift_window` — A NodePool's drift back-off window, which disruption arms and which lapses at its end.
+    - `scheduling` — What the provisioner decided about a pod as it scheduled it: when it acked and decided on it, and the NodeClaim it simulated it on.
+    - `published` — The NodeClass generation whose instance types the instance type feed last published.
+    - `attempted` — The NodeClass generation the instance type feed last asked the provider for instance types of, whatever the outcome.
+    - `overlays_evaluated` — The published NodeClass generation whose instance types the nodeoverlay controller last matched the NodeOverlays against.
+
+### `karpenter_cluster_state_intent_conflicts_total`
+Number of conflicts a conditional intent write returned because the entry's object or the intent field it writes changed since it was read. Labeled by store and field.
+- Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
+- Stability Level: ALPHA
+- Dimensions:
+  - `store` — The cluster state store whose entry the intent field is on.
+    - `nodeclaim` — The NodeClaims: their nodes' deletion marks and buffer pod counts.
+    - `nodepool` — The NodePools: their recorded launch outcomes and drift back-off.
+    - `pod` — The pods: what the provisioner decided as it scheduled each.
+    - `nodeclass` — The NodeClasses: the generations whose instance types the feed last attempted and published, and the published generation the NodeOverlays were matched against.
+  - `field` — The intent field the write wrote.
+    - `deletion` — A NodeClaim's deletion mark, which the disruption queue holds while a command disrupts its node.
+    - `nomination` — A NodeClaim's nomination for a pending pod in a recent scheduling pass, until it lapses.
+    - `buffer_pods` — The CapacityBuffer pods the provisioner's last scheduling pass placed on a NodeClaim's node.
+    - `registration` — A NodePool's recent launch outcomes, which the NodeClaim lifecycle controller records.
+    - `drift_backoff` — A NodePool's drift replacement back-off level, which disruption escalates and resets.
+    - `drift_window` — A NodePool's drift back-off window, which disruption arms and which lapses at its end.
+    - `scheduling` — What the provisioner decided about a pod as it scheduled it: when it acked and decided on it, and the NodeClaim it simulated it on.
+    - `published` — The NodeClass generation whose instance types the instance type feed last published.
+    - `attempted` — The NodeClass generation the instance type feed last asked the provider for instance types of, whatever the outcome.
+    - `overlays_evaluated` — The published NodeClass generation whose instance types the nodeoverlay controller last matched the NodeOverlays against.
+
+### `karpenter_cluster_state_claims_expired_total`
+Number of claims against limits that expired because the caller that reserved them never bound them to an object cluster state saw, or released them. Labeled by store.
+- Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
+- Stability Level: ALPHA
+- Dimensions:
+  - `store` — The cluster state store the claim was held in.
+    - `nodepool` — NodePool limits: static node counts and resource limits.
+    - `capacityquota` — CapacityQuota limits.
+
 ## Cloudprovider Metrics
 
 ### `karpenter_cloudprovider_instance_type_offering_price_estimate`
@@ -1193,7 +1239,7 @@ Total number of errors returned from CloudProvider calls.
 - Stability Level: BETA
 - Dimensions:
   - `controller` — The name of the controller that emitted the metric.
-  - `method` — The CloudProvider interface method that was called, e.g. `Create`, `Delete`, `Get`, `List`, `GetInstanceTypes`, `IsDrifted`.
+  - `method` — The CloudProvider interface method that was called, e.g. `Create`, `Delete`, `Get`, `List`, `InstanceTypes`, `IsDrifted`.
   - `provider` — The name of the cloud provider implementation.
   - `error` — The category of error returned by the CloudProvider call.
     - `NodeClaimNotFoundError` — The NodeClaim's backing instance was not found.
@@ -1208,7 +1254,7 @@ Duration of cloud provider method calls. Labeled by the controller, method name 
 - Stability Level: BETA
 - Dimensions:
   - `controller` — The name of the controller that emitted the metric.
-  - `method` — The CloudProvider interface method that was called, e.g. `Create`, `Delete`, `Get`, `List`, `GetInstanceTypes`, `IsDrifted`.
+  - `method` — The CloudProvider interface method that was called, e.g. `Create`, `Delete`, `Get`, `List`, `InstanceTypes`, `IsDrifted`.
   - `provider` — The name of the cloud provider implementation.
 
 ## Cloudprovider Batcher Metrics
@@ -1287,19 +1333,6 @@ Maximum number of concurrent reconciles per controller
 Total number of conversion webhook panics
 - Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
 - Stability Level: STABLE
-
-### `controller_runtime_client_consistency_wait_duration_seconds`
-Length of time waiting for the cache to observe writes before serving reads.
-- Type: [Histogram](https://prometheus.io/docs/concepts/metric_types/#histogram)
-- Stability Level: STABLE
-- Dimensions:
-  - `operation` — The client read operation that waited for the cache.
-    - `get`
-    - `list`
-  - `result` — The outcome of waiting for the cache to observe prior writes.
-    - `success`
-    - `error`
-    - `timeout`
 
 ### `controller_runtime_active_workers`
 Number of currently used workers per controller

@@ -656,20 +656,26 @@ func hardcodedMetrics() []metricInfo {
 	}
 }
 
-// extracts metric info from prometheus.New*() / opmetrics.NewPrometheus*() calls.
+// extracts metric info from prometheus.New*() / opmetrics.NewPrometheus*() / metrics.NewCollectedGauge() calls.
 // pmetrics.* constructors are deliberately skipped — they build metrics from a
 // runtime type param that can't resolve statically; those are synthesized by
 // perObjectStatusMetrics.
 func metricFromCallExpr(ce *ast.CallExpr) (metricInfo, bool) {
 	funcPkg := getFuncPackage(ce.Fun)
 	// prometheus.New*() has opts at Args[0]; opmetrics.NewPrometheus*() is
-	// (registry, opts, labels) so Args[1].
+	// (registry, opts, labels) so Args[1]; core's metrics.NewCollectedGauge(), the gauges
+	// cluster state's collectors emit, is (opts, labels, stage) so Args[0].
 	var optsIdx int
-	switch funcPkg {
-	case "prometheus":
+	staged := false
+	switch {
+	case funcPkg == "prometheus":
 		optsIdx = 0
-	case "opmetrics":
+	case funcPkg == "opmetrics":
 		optsIdx = 1
+		staged = true
+	case funcPkg == "metrics" && funcCallName(ce.Fun) == "NewCollectedGauge":
+		optsIdx = 0
+		staged = true
 	default:
 		return metricInfo{}, false
 	}
@@ -732,7 +738,7 @@ func metricFromCallExpr(ce *ast.CallExpr) (metricInfo, bool) {
 	// (a plain prometheus.* metric, or the parsed core before it adopts Stage) leaves
 	// it empty; render falls back to the stability lists.
 	var stability string
-	if funcPkg == "opmetrics" {
+	if staged {
 		if stageIdx := optsIdx + 2; len(ce.Args) > stageIdx {
 			stability = stabilityFromStage(ce.Args[stageIdx])
 		}
