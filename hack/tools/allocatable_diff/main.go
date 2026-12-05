@@ -33,6 +33,7 @@ import (
 	corecloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
 	coreoperator "sigs.k8s.io/karpenter/pkg/operator"
 
+	awsv1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 	"github.com/aws/karpenter-provider-aws/pkg/cloudprovider"
 	"github.com/aws/karpenter-provider-aws/pkg/operator"
 	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
@@ -80,10 +81,9 @@ func main() {
 		op.SecurityGroupProvider,
 		op.CapacityReservationProvider,
 		op.PlacementGroupProvider,
-		op.InstanceTypeStore,
 		lo.ToPtr(""),
 	)
-	instanceTypes := lo.Must(cloudProvider.GetInstanceTypes(ctx, nil))
+	instanceTypes := lo.Must(cloudProvider.InstanceTypes(ctx, &awsv1.EC2NodeClass{})).Items
 
 	// Write the header information into the CSV
 	lo.Must0(w.Write([]string{"Instance Type", "Expected Capacity", "", "", "Expected Allocatable", "", "", "Actual Capacity", "", "", "Actual Allocatable", ""}))

@@ -18,7 +18,6 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
-	"sigs.k8s.io/karpenter/pkg/controllers/nodeoverlay"
 	"sigs.k8s.io/karpenter/pkg/events"
 
 	"github.com/samber/lo"
@@ -45,7 +44,6 @@ func New(
 	securityGroupProvider securitygroup.Provider,
 	capacityReservationProvider capacityreservation.Provider,
 	placementGroupProvider placementgroup.Provider,
-	instanceTypeStore *nodeoverlay.InstanceTypeStore,
 	opts ...cloudprovider.Option,
 ) *CloudProvider {
 	return &CloudProvider{
@@ -58,7 +56,6 @@ func New(
 			securityGroupProvider,
 			capacityReservationProvider,
 			placementGroupProvider,
-			instanceTypeStore,
 			lo.ToPtr(""),
 			opts...,
 		),

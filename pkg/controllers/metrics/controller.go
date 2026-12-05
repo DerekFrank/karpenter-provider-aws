@@ -24,6 +24,7 @@ import (
 	"github.com/awslabs/operatorpkg/singleton"
 	"github.com/samber/lo"
 	"go.uber.org/multierr"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	controllerruntime "sigs.k8s.io/controller-runtime"
@@ -32,6 +33,8 @@ import (
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	coreoptions "sigs.k8s.io/karpenter/pkg/operator/options"
+
+	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 )
 
 type metricDimensions struct {
@@ -62,7 +65,7 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	price := map[metricDimensions]float64{}
 	var errs error
 	for _, nodePool := range nodePools.Items {
-		instanceTypes, err := c.cloudProvider.GetInstanceTypes(ctx, &nodePool)
+		instanceTypes, err := c.instanceTypes(ctx, &nodePool)
 		if err != nil {
 			// Keep going rather than abandoning the reconcile. A NodePool whose instance types can't be
 			// resolved -- an undecodable spec.kubelet, for instance -- would otherwise suppress the
@@ -112,6 +115,22 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 		return reconciler.Result{}, errs
 	}
 	return reconciler.Result{RequeueAfter: time.Minute}, nil
+}
+
+// instanceTypes returns the instance types of the NodePool's EC2NodeClass, or none if it has no EC2NodeClass.
+func (c *Controller) instanceTypes(ctx context.Context, nodePool *karpv1.NodePool) ([]*cloudprovider.InstanceType, error) {
+	if nodePool.Spec.Template.Spec.NodeClassRef == nil {
+		return nil, nil
+	}
+	nodeClass := &v1.EC2NodeClass{}
+	if err := c.kubeClient.Get(ctx, types.NamespacedName{Name: nodePool.Spec.Template.Spec.NodeClassRef.Name}, nodeClass); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	set, err := c.cloudProvider.InstanceTypes(ctx, nodeClass)
+	if err != nil {
+		return nil, err
+	}
+	return set.Items, nil
 }
 
 func (c *Controller) Register(_ context.Context, m manager.Manager) error {

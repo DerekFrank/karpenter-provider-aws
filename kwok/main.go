@@ -17,13 +17,11 @@ import (
 
 	"github.com/samber/lo"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/metrics"
+	"sigs.k8s.io/karpenter/pkg/cluster"
+	"sigs.k8s.io/karpenter/pkg/cluster/repair"
 	corecontrollers "sigs.k8s.io/karpenter/pkg/controllers"
-	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
-	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	coreoperator "sigs.k8s.io/karpenter/pkg/operator"
 	karpoptions "sigs.k8s.io/karpenter/pkg/operator/options"
-
-	"sigs.k8s.io/karpenter/pkg/cloudprovider/overlay"
 
 	"github.com/aws/karpenter-provider-aws/kwok/cloudprovider"
 	"github.com/aws/karpenter-provider-aws/kwok/operator"
@@ -45,14 +43,14 @@ func main() {
 		op.SecurityGroupProvider,
 		op.CapacityReservationProvider,
 		op.PlacementGroupProvider,
-		op.InstanceTypeStore,
 		awscloudprovider.WithLegacyRepairPolicies(karpoptions.FromContext(ctx).LegacyNodeRepair),
 		awscloudprovider.WithRebootForRepair(options.FromContext(ctx).FeatureGates.RebootForRepair),
 	)
-	overlayUndecoratedCloudProvider := metrics.Decorate(kwokAWSCloudProvider)
-	cloudProvider := overlay.Decorate(overlayUndecoratedCloudProvider, op.GetClient(), op.InstanceTypeStore)
-	repairPolicyMatcher := lo.Must(health.NewRepairPolicyMatcher(ctx, cloudProvider))
-	clusterState := state.NewCluster(op.Clock, op.GetClient(), cloudProvider, state.WithRepairPolicyMatcher(repairPolicyMatcher))
+	cloudProvider := metrics.Decorate(kwokAWSCloudProvider)
+	repairPolicyMatcher := lo.Must(repair.NewPolicyMatcher(ctx, cloudProvider))
+	clusterState := cluster.New(ctx, op.Clock, op.GetClient(), cloudProvider, cluster.WithRepairPolicyMatcher(repairPolicyMatcher))
+	defer clusterState.Close()
+	lo.Must0(clusterState.Register(op.Manager))
 
 	if karpoptions.FromContext(ctx).FeatureGates.ReservedCapacity {
 		v1.CapacityReservationsEnabled = true
@@ -80,9 +78,7 @@ func main() {
 			op.GetClient(),
 			op.EventRecorder,
 			cloudProvider,
-			overlayUndecoratedCloudProvider,
 			clusterState,
-			op.InstanceTypeStore,
 			op.PredictionStore,
 			corecontrollers.WithVPAPrediction(),
 		)...).

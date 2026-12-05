@@ -25,6 +25,10 @@ import (
 	"github.com/awslabs/operatorpkg/status"
 	"github.com/samber/lo"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/workqueue"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	corecloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -41,8 +45,9 @@ const (
 var _ corecloudprovider.CloudProvider = (*CloudProvider)(nil)
 
 type CloudProvider struct {
-	InstanceTypes []*corecloudprovider.InstanceType
-	ValidAMIs     []string
+	// Types are the instance types InstanceTypes returns for every NodeClass, or one default instance type if nil.
+	Types     []*corecloudprovider.InstanceType
+	ValidAMIs []string
 }
 
 func (c *CloudProvider) Create(_ context.Context, _ *karpv1.NodeClaim) (*karpv1.NodeClaim, error) {
@@ -57,13 +62,18 @@ func (c *CloudProvider) Create(_ context.Context, _ *karpv1.NodeClaim) (*karpv1.
 	}, nil
 }
 
-func (c *CloudProvider) GetInstanceTypes(_ context.Context, _ *karpv1.NodePool) ([]*corecloudprovider.InstanceType, error) {
-	if c.InstanceTypes != nil {
-		return c.InstanceTypes, nil
+func (c *CloudProvider) InstanceTypes(_ context.Context, nodeClass client.Object) (corecloudprovider.InstanceTypeSet, error) {
+	if c.Types != nil {
+		return corecloudprovider.InstanceTypeSet{Items: c.Types, ObservedGeneration: nodeClass.GetGeneration()}, nil
 	}
-	return []*corecloudprovider.InstanceType{
+	return corecloudprovider.InstanceTypeSet{Items: []*corecloudprovider.InstanceType{
 		{Name: "default-instance-type"},
-	}, nil
+	}, ObservedGeneration: nodeClass.GetGeneration()}, nil
+}
+
+// InstanceTypeChanges emits nothing: the instance types change only when Types is set, before the CloudProvider is used.
+func (c *CloudProvider) InstanceTypeChanges() source.TypedSource[reconcile.Request] {
+	return source.Func(func(context.Context, workqueue.TypedRateLimitingInterface[reconcile.Request]) error { return nil })
 }
 
 func (c *CloudProvider) IsDrifted(_ context.Context, nodeClaim *karpv1.NodeClaim) (corecloudprovider.DriftReason, error) {

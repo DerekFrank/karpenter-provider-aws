@@ -26,14 +26,14 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"sigs.k8s.io/karpenter/pkg/controllers/nodeoverlay"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	coreapis "sigs.k8s.io/karpenter/pkg/apis"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/events"
-	karpoptions "sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
 
 	"github.com/aws/karpenter-provider-aws/pkg/apis"
@@ -73,7 +73,7 @@ type CloudProvider struct {
 	securityGroupProvider       securitygroup.Provider
 	capacityReservationProvider capacityreservation.Provider
 	placementGroupProvider      placementgroup.Provider
-	instanceTypeStore           *nodeoverlay.InstanceTypeStore
+	instanceTypeChanges         *instanceTypeChanges
 	nvidiaDRAProvider           nvidiadra.Provider
 	efaDRAProvider              efadra.Provider
 	legacyRepairPolicies        bool
@@ -90,7 +90,6 @@ func New(
 	securityGroupProvider securitygroup.Provider,
 	capacityReservationProvider capacityreservation.Provider,
 	placementGroupProvider placementgroup.Provider,
-	store *nodeoverlay.InstanceTypeStore,
 	caBundle *string,
 	opts ...Option,
 ) *CloudProvider {
@@ -103,13 +102,17 @@ func New(
 		capacityReservationProvider: capacityReservationProvider,
 		placementGroupProvider:      placementGroupProvider,
 		recorder:                    recorder,
-		instanceTypeStore:           store,
+		instanceTypeChanges:         newInstanceTypeChanges(),
 		nvidiaDRAProvider:           nvidiadra.NewDefaultProvider(),
 		efaDRAProvider:              efadra.NewDefaultProvider(),
 		caBundle:                    caBundle,
 	}
 	for _, opt := range opts {
 		opt(c)
+	}
+	// The docs generators build a CloudProvider without providers, for its repair policies.
+	if instanceTypeProvider != nil {
+		instanceTypeProvider.OnChange(c.instanceTypeChanges.notify)
 	}
 	return c
 }
@@ -162,17 +165,8 @@ func (c *CloudProvider) Create(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 	if err != nil {
 		return nil, cloudprovider.NewCreateError(fmt.Errorf("resolving instance types, %w", err), "InstanceTypeResolutionFailed", "Error resolving instance types")
 	}
-	if karpoptions.FromContext(ctx).FeatureGates.NodeOverlay {
-		// NodeOverlays are applied able to a set of instance types defined in a NodePool
-		// This means standalone node claims do not support node overlays.
-		// This choice was made as there are no active use cases for it
-		if nodePoolName, ok := nodeClaim.Labels[v1.NodePoolTagKey]; ok {
-			instanceTypes, err = c.instanceTypeStore.ApplyAll(nodePoolName, instanceTypes)
-			if err != nil {
-				return nil, fmt.Errorf("creating instance, %w", err)
-			}
-		}
-	}
+	// TODO(port): NodeOverlays were applied here, from core's InstanceTypeStore, which cluster state replaced. Applying them
+	// again needs the provider to read the NodePool's instance types from cluster state, which is undecided.
 	instance, err := c.instanceProvider.Create(ctx, nodeClass, nodeClaim, tags, instanceTypes)
 	if err != nil {
 		return nil, fmt.Errorf("creating instance, %w", err)
@@ -233,34 +227,41 @@ func (c *CloudProvider) Get(ctx context.Context, providerID string) (*karpv1.Nod
 	return c.instanceToNodeClaim(ctx, instance, instanceType, nc, nil), nil
 }
 
-// GetInstanceTypes returns all available InstanceTypes
-func (c *CloudProvider) GetInstanceTypes(ctx context.Context, nodePool *karpv1.NodePool) ([]*cloudprovider.InstanceType, error) {
-	c.warnOnLikelyIncorrectRequirements(nodePool)
-	nodeClass, err := c.resolveNodeClassFromNodePool(ctx, nodePool)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			// If we can't resolve the NodeClass, then it's impossible for us to resolve the instance types
-			c.recorder.Publish(cloudproviderevents.NodePoolFailedToResolveNodeClass(nodePool))
-			return nil, nil
-		}
-		return nil, fmt.Errorf("resolving nodeclass, %w", err)
+// InstanceTypes returns every instance type of an EC2NodeClass, at the generation it's passed. A terminating
+// EC2NodeClass has none.
+func (c *CloudProvider) InstanceTypes(ctx context.Context, obj client.Object) (cloudprovider.InstanceTypeSet, error) {
+	nodeClass, ok := obj.(*v1.EC2NodeClass)
+	if !ok {
+		return cloudprovider.InstanceTypeSet{}, fmt.Errorf("resolving instance types, unsupported NodeClass %T", obj)
 	}
-	// TODO, break this coupling
+	set := cloudprovider.InstanceTypeSet{ObservedGeneration: nodeClass.Generation}
+	if !nodeClass.DeletionTimestamp.IsZero() {
+		return set, nil
+	}
 	instanceTypes, err := c.instanceTypeProvider.List(ctx, nodeClass)
 	if err != nil {
-		return nil, err
+		return cloudprovider.InstanceTypeSet{}, err
 	}
 	// Populate DRA DynamicResources for the instance types, based on the DRA drivers we support.
 	c.populateDynamicResources(ctx, nodeClass, instanceTypes)
-	return instanceTypes, nil
+	set.Items = instanceTypes
+	return set, nil
 }
 
-var likelyIncorrectRequirementHints = map[string]string{
+// InstanceTypeChanges emits every EC2NodeClass whenever the state their instance types are computed from changes out of
+// band, and once a minute, for the state that changes only as time passes.
+func (c *CloudProvider) InstanceTypeChanges() source.TypedSource[reconcile.Request] {
+	return c.instanceTypeChanges
+}
+
+var likelyIncorrectRequirementHints = map[string]string{ //nolint:unused // see warnOnLikelyIncorrectRequirements
 	"eks.amazonaws.com/capacityType": fmt.Sprintf("Use requirement %q instead", karpv1.CapacityTypeLabelKey),
 	"eks.amazonaws.com/nodegroup":    fmt.Sprintf("To target this NodePool, select on the %q node label from your pods instead", karpv1.NodePoolLabelKey),
 }
 
-func (c *CloudProvider) warnOnLikelyIncorrectRequirements(nodePool *karpv1.NodePool) {
+// TODO(port): this ran on each GetInstanceTypes, once per NodePool. InstanceTypes is asked per EC2NodeClass, so nothing
+// calls it until it has a NodePool to run on.
+func (c *CloudProvider) warnOnLikelyIncorrectRequirements(nodePool *karpv1.NodePool) { //nolint:unused
 	for _, requirement := range nodePool.Spec.Template.Spec.Requirements {
 		if requirement.Operator == corev1.NodeSelectorOpDoesNotExist {
 			continue
@@ -286,14 +287,8 @@ func (c *CloudProvider) getInstanceType(ctx context.Context, nodePool *karpv1.No
 	if err != nil {
 		return nil, fmt.Errorf("resolving instancetype, %w", err)
 	}
-	if karpoptions.FromContext(ctx).FeatureGates.NodeOverlay {
-		it, err = c.instanceTypeStore.Apply(nodePool.Name, it)
-		if err != nil {
-			return nil, fmt.Errorf("resolving instancetype, %w", err)
-		}
-	}
-
-	return it, err
+	// TODO(port): NodeOverlays were applied here too; see Create.
+	return it, nil
 }
 
 func (c *CloudProvider) Delete(ctx context.Context, nodeClaim *karpv1.NodeClaim) error {
