@@ -18,15 +18,20 @@ import (
 	"context"
 
 	"k8s.io/apimachinery/pkg/util/sets"
+
+	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
 )
 
 type NoopProvider interface {
 	IsZonalShifted(context.Context, string) bool
 	UpdateZonalShifts(context.Context) error
 	ShiftedZones() sets.Set[string]
+	OnChange(fn func())
 }
 
 type DefaultNoopProvider struct {
+	// Changes never notifies: there are no zonal shifts.
+	awscache.Changes
 }
 
 func NewNoopProvider() *DefaultNoopProvider {

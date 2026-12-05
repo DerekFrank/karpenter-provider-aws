@@ -27,6 +27,7 @@ import (
 	"k8s.io/utils/clock"
 
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
+	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
 )
 
 type Query struct {
@@ -108,6 +109,9 @@ func (q *Query) DescribeCapacityReservationsInput() *ec2.DescribeCapacityReserva
 const terminatedInstanceTTL = 15 * time.Minute
 
 type availabilityCache struct {
+	// Changes notifies each change of a reservation's available count.
+	awscache.Changes
+
 	mu                sync.RWMutex
 	availabilityCache *cache.Cache
 	terminationCache  *cache.Cache // instance IDs whose slot was already returned
@@ -121,6 +125,7 @@ type availabilityCacheEntry struct {
 
 func (c *availabilityCache) syncAvailability(availability map[string]int) {
 	now := c.clk.Now()
+	defer c.Notify()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for id, count := range availability {
@@ -133,6 +138,7 @@ func (c *availabilityCache) syncAvailability(availability map[string]int) {
 
 func (c *availabilityCache) MarkLaunched(reservationID string) {
 	now := c.clk.Now()
+	defer c.Notify()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.availabilityCache.Get(reservationID)
@@ -156,6 +162,7 @@ func (c *availabilityCache) MarkTerminated(reservationID, instanceID string) {
 	// the termination call and the instance state transitioning to terminated. This can be a pretty big gap, so a time
 	// based comparison would have limited value. In the worst case, this can result in us overestimating the available
 	// capacity, but we'd rather overestimate than underestimate.
+	defer c.Notify()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// Delete keeps returning NotFound after the instance is gone, so only return its slot once.
@@ -184,6 +191,7 @@ func (c *availabilityCache) GetAvailableInstanceCount(reservationID string) int 
 // reservation on a ReservationCapacityExceeded error (so a shared ODCR filled out-of-band stops being selected before
 // the next EC2 sync); tests also use it to seed availability without reconciling the nodeclass controller.
 func (c *availabilityCache) SetAvailableInstanceCount(reservationID string, count int) {
+	defer c.Notify()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.availabilityCache.SetDefault(reservationID, &availabilityCacheEntry{

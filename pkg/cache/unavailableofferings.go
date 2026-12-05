@@ -58,6 +58,9 @@ func WithPlacementGroupPartition(partition string) UnavailableOfferingsOption {
 // attempting to launch the capacity. These offerings are ignored as long as they are in the cache on
 // GetInstanceTypes responses
 type UnavailableOfferings struct {
+	// Changes notifies each change of which offerings are unavailable, an entry's expiry included.
+	Changes
+
 	// key: <capacityType>:<instanceType>:<zone>, value: struct{}{}
 	offeringCache         *cache.Cache
 	offeringCacheSeqNumMu sync.RWMutex
@@ -87,12 +90,15 @@ func NewUnavailableOfferings() *UnavailableOfferings {
 		uo.offeringCacheSeqNumMu.Lock()
 		uo.offeringCacheSeqNum[ec2types.InstanceType(elems[1])]++
 		uo.offeringCacheSeqNumMu.Unlock()
+		uo.Notify()
 	})
 	uo.capacityTypeCache.OnEvicted(func(k string, _ any) {
 		uo.capacityTypeCacheSeqNum.Add(1)
+		uo.Notify()
 	})
 	uo.subnetCache.OnEvicted(func(k string, _ any) {
 		uo.subnetCacheSeqNum.Add(1)
+		uo.Notify()
 	})
 	return uo
 }
@@ -153,16 +159,19 @@ func (u *UnavailableOfferings) MarkUnavailable(ctx context.Context, instanceType
 	u.offeringCacheSeqNumMu.Lock()
 	u.offeringCacheSeqNum[instanceType]++
 	u.offeringCacheSeqNumMu.Unlock()
+	u.Notify()
 }
 
 func (u *UnavailableOfferings) MarkCapacityTypeUnavailable(capacityType string) {
 	u.capacityTypeCache.SetDefault(capacityType, struct{}{})
 	u.capacityTypeCacheSeqNum.Add(1)
+	u.Notify()
 }
 
 func (u *UnavailableOfferings) MarkSubnetUnavailable(subnetID string) {
 	u.subnetCache.SetDefault(subnetID, struct{}{})
 	u.subnetCacheSeqNum.Add(1)
+	u.Notify()
 }
 
 func (u *UnavailableOfferings) Delete(instanceType ec2types.InstanceType, zone string, capacityType string) {
@@ -173,6 +182,7 @@ func (u *UnavailableOfferings) Flush() {
 	u.offeringCache.Flush()
 	u.capacityTypeCache.Flush()
 	u.subnetCache.Flush()
+	u.Notify()
 }
 
 // key returns the cache key for all offerings in the cache.

@@ -39,6 +39,8 @@ type Provider interface {
 	MarkLaunched(string)
 	// MarkTerminated returns instanceID's slot to the reservation. Repeat calls for the same instance are no-ops.
 	MarkTerminated(reservationID, instanceID string)
+	// OnChange subscribes fn to each change of a reservation's available count.
+	OnChange(fn func())
 }
 
 type DefaultProvider struct {

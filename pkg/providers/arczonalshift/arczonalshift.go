@@ -28,15 +28,22 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	sdk "github.com/aws/karpenter-provider-aws/pkg/aws"
+	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
 )
 
 type Provider interface {
 	IsZonalShifted(context.Context, string) bool
 	UpdateZonalShifts(context.Context) error
 	ShiftedZones() sets.Set[string]
+	// OnChange subscribes fn to each refresh of the zonal shifts.
+	OnChange(fn func())
 }
 
 type DefaultProvider struct {
+	// Changes notifies each refresh of the zonal shifts, which also lets a shift that expired since the last refresh
+	// be seen.
+	awscache.Changes
+
 	sync.RWMutex
 	zonalShiftStatuses map[string]shiftStatus
 
@@ -61,6 +68,16 @@ func NewProvider(client sdk.ARCZonalShiftAPI, clk clock.Clock, clusterArn string
 }
 
 func (p *DefaultProvider) UpdateZonalShifts(ctx context.Context) error {
+	if err := p.updateZonalShifts(ctx); err != nil {
+		return err
+	}
+	p.Notify()
+	return nil
+}
+
+// updateZonalShifts refreshes the zonal shifts without notifying, for a read that hydrates them: what it reads is
+// already the refreshed state, and a subscriber that reads them could otherwise be notified by its own read.
+func (p *DefaultProvider) updateZonalShifts(ctx context.Context) error {
 
 	input := &arczonalshift.GetManagedResourceInput{ResourceIdentifier: &p.clusterArn}
 	result, err := p.arcZonalShiftAPI.GetManagedResource(ctx, input)
@@ -101,7 +118,7 @@ func (p *DefaultProvider) ensureHydrated(ctx context.Context) {
 		return
 	}
 
-	if err := p.UpdateZonalShifts(ctx); err != nil {
+	if err := p.updateZonalShifts(ctx); err != nil {
 		log.FromContext(ctx).Error(err, "failed to hydrate zonal shift cache")
 		return
 	}

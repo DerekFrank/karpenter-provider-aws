@@ -86,9 +86,16 @@ type Provider interface {
 	// type and returns an error describing the first per-instance-type evaluation failure. A compile-only check
 	// cannot catch these because the instance-type variables aren't known until an instance type is in hand.
 	ValidateKubeletExpressions(context.Context, NodeClass) error
+	// OnChange subscribes fn to each change, out of band, of the state List computes instance types from: the instance
+	// types and offerings EC2 reports, the discovered capacities, the prices, the unavailable offerings, the capacity
+	// reservations' availability and the zonal shifts. A change of a NodeClass itself isn't notified.
+	OnChange(fn func())
 }
 
 type DefaultProvider struct {
+	// Changes notifies each change, out of band, of the state the instance types are computed from.
+	awscache.Changes
+
 	ec2api                sdk.EC2API
 	subnetProvider        subnet.Provider
 	instanceTypesResolver Resolver
@@ -156,6 +163,13 @@ func NewDefaultProvider(
 			additionalResolvers...,
 		),
 	}
+	// The docs generators and tools build a provider without some of these.
+	for _, source := range []interface{ OnChange(func()) }{pricingProvider, capacityReservationProvider, zonalshiftProvider} {
+		if source != nil {
+			source.OnChange(p.Notify)
+		}
+	}
+	unavailableOfferingsCache.OnChange(p.Notify)
 	return p
 }
 
@@ -428,6 +442,13 @@ func (p *DefaultProvider) UpdateInstanceTypes(ctx context.Context) error {
 	// DO NOT REMOVE THIS LOCK ----------------------------------------------------------------------------
 	// We lock here so that multiple callers to getInstanceTypeOfferings do not result in cache misses and multiple
 	// calls to EC2 when we could have just made one call.
+	// Notify once the lock is released, since a subscriber may list the instance types.
+	changed := false
+	defer func() {
+		if changed {
+			p.Notify()
+		}
+	}()
 	p.muInstanceTypesInfo.Lock()
 	defer p.muInstanceTypesInfo.Unlock()
 
@@ -459,6 +480,7 @@ func (p *DefaultProvider) UpdateInstanceTypes(ctx context.Context) error {
 		// This is to not create new keys with duplicate instance types option
 		p.instanceTypesCache.Flush() // None of the cached instance type info is valid when the instance type info changes
 		log.FromContext(ctx).WithValues("count", len(instanceTypes)).V(1).Info("discovered instance types")
+		changed = true
 	}
 	p.instanceTypesInfo = lo.SliceToMap(instanceTypes, func(i ec2types.InstanceTypeInfo) (ec2types.InstanceType, ec2types.InstanceTypeInfo) {
 		return i.InstanceType, i
@@ -472,6 +494,13 @@ func (p *DefaultProvider) UpdateInstanceTypeOfferings(ctx context.Context) error
 	// calls to EC2 when we could have just made one call. This lock is here because multiple callers to EC2 result
 	// in A LOT of extra memory generated from the response for simultaneous callers.
 	// TODO @joinnis: This can be made more efficient by holding a Read lock and only obtaining the Write if not in cache
+	// Notify once the lock is released, since a subscriber may list the instance types.
+	changed := false
+	defer func() {
+		if changed {
+			p.Notify()
+		}
+	}()
 	p.muInstanceTypesOfferings.Lock()
 	defer p.muInstanceTypesOfferings.Unlock()
 
@@ -503,6 +532,7 @@ func (p *DefaultProvider) UpdateInstanceTypeOfferings(ctx context.Context) error
 		// This is to not create new keys with duplicate instance type offerings option
 		p.instanceTypesCache.Flush() // None of the cached instance type info is valid when the instance type offerings info changes
 		log.FromContext(ctx).WithValues("instance-type-count", len(instanceTypeOfferings)).V(1).Info("discovered offerings for instance types")
+		changed = true
 	}
 	p.instanceTypesOfferings = instanceTypeOfferings
 
@@ -541,6 +571,7 @@ func (p *DefaultProvider) UpdateInstanceTypeCapacityFromNode(ctx context.Context
 		// Only log if we haven't discovered the capacity for the instance type yet or the discovered capacity is **less** than the cached capacity
 		if !ok || actualCapacity.Cmp(cachedCapacity.(resource.Quantity)) < 0 {
 			log.FromContext(ctx).WithValues("memory-capacity", actualCapacity, "instance-type", instanceTypeName).V(1).Info("updating discovered capacity cache")
+			p.Notify()
 		}
 	}
 	return nil

@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	sdk "github.com/aws/karpenter-provider-aws/pkg/aws"
+	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -47,6 +48,8 @@ type Provider interface {
 	SpotPrice(ec2types.InstanceType, string) (float64, bool)
 	UpdateOnDemandPricing(context.Context) error
 	UpdateSpotPricing(context.Context) error
+	// OnChange subscribes fn to each change of the prices.
+	OnChange(fn func())
 }
 
 // DefaultProvider provides actual pricing data to the AWS cloud provider to allow it to make more informed decisions
@@ -65,6 +68,9 @@ func WithSkipRegionCheck() ProviderOption {
 }
 
 type DefaultProvider struct {
+	// Changes notifies each change of the prices.
+	awscache.Changes
+
 	ec2             sdk.EC2API
 	pricing         sdk.PricingAPI
 	region          string
@@ -212,6 +218,13 @@ func (p *DefaultProvider) UpdateOnDemandPricing(ctx context.Context) error {
 		return nil
 	}
 
+	// Notify once the lock is released, since a subscriber may read the prices.
+	changed := false
+	defer func() {
+		if changed {
+			p.Notify()
+		}
+	}()
 	p.muOnDemand.Lock()
 	defer p.muOnDemand.Unlock()
 
@@ -259,6 +272,7 @@ func (p *DefaultProvider) UpdateOnDemandPricing(ctx context.Context) error {
 	p.onDemandPrices = lo.Assign(p.onDemandPrices, onDemandPrices, onDemandMetalPrices)
 	if p.cm.HasChanged("on-demand-prices", p.onDemandPrices) {
 		log.FromContext(ctx).WithValues("instance-type-count", len(p.onDemandPrices)).V(1).Info("updated on-demand pricing")
+		changed = true
 	}
 	return nil
 }
@@ -396,6 +410,13 @@ func (p *DefaultProvider) onDemandPage(ctx context.Context, output *pricing.GetP
 func (p *DefaultProvider) UpdateSpotPricing(ctx context.Context) error {
 	prices := map[ec2types.InstanceType]zonal{}
 
+	// Notify once the lock is released, since a subscriber may read the prices.
+	changed := false
+	defer func() {
+		if changed {
+			p.Notify()
+		}
+	}()
 	p.muSpot.Lock()
 	defer p.muSpot.Unlock()
 
@@ -435,6 +456,7 @@ func (p *DefaultProvider) UpdateSpotPricing(ctx context.Context) error {
 		log.FromContext(ctx).WithValues(
 			"instance-type-count", len(p.spotPrices),
 			"offering-count", totalOfferings).V(1).Info("updated spot pricing with instance types and offerings")
+		changed = true
 	}
 	return nil
 }
