@@ -3953,8 +3953,10 @@ var _ = Describe("InstanceTypeProvider", func() {
 		var newProviderWithFailingResolver func(resolver instancetype.Resolver) *instancetype.DefaultProvider
 		BeforeEach(func() {
 			newProviderWithFailingResolver = func(resolver instancetype.Resolver) *instancetype.DefaultProvider {
+				// Its own instance type cache: the instance type feed fills the environment's with what the environment's
+				// resolver resolves.
 				return instancetype.NewDefaultProvider(
-					awsEnv.InstanceTypeCache,
+					cache.New(awscache.InstanceTypesZonesAndOfferingsTTL, awscache.DefaultCleanupInterval),
 					awsEnv.OfferingCache,
 					awsEnv.DiscoveredCapacityCache,
 					awsEnv.EC2API,
@@ -4306,10 +4308,11 @@ func (r *fakeOfferingResolver) ResolveOfferings(
 }
 
 // newProviderWithResolver builds an instance type provider backed by the given Resolver, sharing the test
-// environment's caches and dependencies.
+// environment's dependencies and its caches but the instance type cache, which the instance type feed fills with what
+// the environment's resolver resolves.
 func newProviderWithResolver(resolver instancetype.Resolver) *instancetype.DefaultProvider {
 	return instancetype.NewDefaultProvider(
-		awsEnv.InstanceTypeCache,
+		cache.New(awscache.InstanceTypesZonesAndOfferingsTTL, awscache.DefaultCleanupInterval),
 		awsEnv.OfferingCache,
 		awsEnv.DiscoveredCapacityCache,
 		awsEnv.EC2API,
