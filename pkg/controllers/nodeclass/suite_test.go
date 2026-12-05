@@ -73,7 +73,7 @@ var _ = BeforeSuite(func() {
 	ctx = options.ToContext(ctx, test.Options())
 	awsEnv = test.NewEnvironment(ctx, env)
 	cloudProvider = cloudprovider.New(awsEnv.InstanceTypesProvider, awsEnv.InstanceProvider, events.NewRecorder(&record.FakeRecorder{}),
-		env.Client, awsEnv.AMIProvider, awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.InstanceTypeStore, lo.ToPtr(""))
+		env.Overlay, awsEnv.AMIProvider, awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, lo.ToPtr(""))
 })
 
 var _ = AfterSuite(func() {
@@ -89,7 +89,7 @@ var _ = BeforeEach(func() {
 	Expect(awsEnv.InstanceTypesProvider.UpdateInstanceTypeOfferings(ctx)).To(Succeed())
 	controller = nodeclass.NewController(
 		awsEnv.Clock,
-		env.Client,
+		env.Overlay,
 		cloudProvider,
 		events.NewRecorder(&record.FakeRecorder{}),
 		fake.DefaultRegion,

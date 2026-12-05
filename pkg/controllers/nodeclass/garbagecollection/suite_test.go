@@ -87,17 +87,16 @@ var _ = BeforeSuite(func() {
 		awsEnv.InstanceTypesProvider,
 		awsEnv.InstanceProvider,
 		events.NewRecorder(&record.FakeRecorder{}),
-		env.Client,
+		env.Overlay,
 		awsEnv.AMIProvider,
 		awsEnv.SecurityGroupProvider,
 		awsEnv.CapacityReservationProvider,
 		awsEnv.PlacementGroupProvider,
-		awsEnv.InstanceTypeStore,
 		lo.ToPtr(""),
 	)
 
 	gcController = garbagecollection.NewController(
-		env.Client,
+		env.Overlay,
 		cloudProvider,
 		awsEnv.InstanceProfileProvider,
 		fake.DefaultRegion,

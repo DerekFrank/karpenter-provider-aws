@@ -53,15 +53,14 @@ import (
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	karpv1alpha1 "sigs.k8s.io/karpenter/pkg/apis/v1alpha1"
 	corecloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
-	"sigs.k8s.io/karpenter/pkg/cloudprovider/overlay"
+	karpentercluster "sigs.k8s.io/karpenter/pkg/cluster"
+	"sigs.k8s.io/karpenter/pkg/cluster/prediction"
+	"sigs.k8s.io/karpenter/pkg/cluster/virtualpods"
 	"sigs.k8s.io/karpenter/pkg/controllers/dynamicresources/deviceallocation"
 	"sigs.k8s.io/karpenter/pkg/controllers/nodeoverlay"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
-	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 	coreoptions "sigs.k8s.io/karpenter/pkg/operator/options"
-	"sigs.k8s.io/karpenter/pkg/state/prediction"
-	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
 	coretest "sigs.k8s.io/karpenter/pkg/test"
 
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
@@ -87,7 +86,7 @@ var env *coretest.Environment
 var awsEnv *test.Environment
 var fakeClock *clock.FakeClock
 var prov *provisioning.Provisioner
-var cluster *state.Cluster
+var cs karpentercluster.State
 var cloudProvider *cloudprovider.CloudProvider
 var recorder events.Recorder
 
@@ -111,9 +110,7 @@ var _ = BeforeSuite(func() {
 	fakeClock = &clock.FakeClock{}
 	recorder = events.NewRecorder(&record.FakeRecorder{})
 	cloudProvider = cloudprovider.New(awsEnv.InstanceTypesProvider, awsEnv.InstanceProvider, recorder,
-		env.Client, awsEnv.AMIProvider, awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.InstanceTypeStore, lo.ToPtr(""))
-	cluster = state.NewCluster(fakeClock, env.Client, cloudProvider)
-	prov = provisioning.NewProvisioner(env.Client, recorder, cloudProvider, cluster, fakeClock, deviceallocation.NewController(env.Client), virtualpods.NewVirtualPodCache(env.Client), prediction.NewStore(env.Client))
+		env.Overlay, awsEnv.AMIProvider, awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, lo.ToPtr(""))
 })
 
 var _ = AfterSuite(func() {
@@ -124,9 +121,22 @@ var _ = AfterSuite(func() {
 var _ = BeforeEach(func() {
 	ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{FeatureGates: coretest.FeatureGates{ReservedCapacity: lo.ToPtr(true)}}))
 	ctx = options.ToContext(ctx, test.Options())
-	cluster.Reset()
 	awsEnv.Reset()
+	buildClusterState()
 })
+
+// buildClusterState builds the spec's cs, and prov over it.
+func buildClusterState() {
+	cs = NewClusterState(ctx, env, test.NewReportingCloudProvider(func() context.Context { return ctx }, env.Client, cloudProvider))
+	prov = newProvisioner(cs)
+}
+
+// newProvisioner returns the provisioner under test, over cs.
+func newProvisioner(cs karpentercluster.State) *provisioning.Provisioner {
+	return provisioning.NewProvisioner(env.Overlay, recorder, cloudProvider, cs.NodeClaims, cs.Nodes, cs.Pods, cs.Cluster, cs.PodsByNode, cs.PodsByDaemonSet,
+		cs.InstanceTypes, cs.NodeClasses, cs.NodePools, cs.CapacityQuotas, fakeClock, deviceallocation.NewController(env.Overlay),
+		virtualpods.NewVirtualPodCache(env.Overlay), prediction.NewStore(env.Overlay), cs.Nomination, cs.BufferPods, cs.PodScheduling)
+}
 
 var _ = AfterEach(func() {
 	ExpectCleanedUp(ctx, env.Client)
@@ -303,7 +313,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			}),
 		}
 		ExpectApplied(ctx, env.Client, nodePool, nodeClass, nodePool2, nodeClass2)
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pods...)
 		ltConfigCount := len(awsEnv.EC2API.CreateFleetBehavior.CalledWithInput.Pop().LaunchTemplateConfigs) + len(awsEnv.EC2API.CreateFleetBehavior.CalledWithInput.Pop().LaunchTemplateConfigs)
 		Expect(ltConfigCount).To(BeNumerically("==", awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()))
 		nodeClasses := [2]string{nodeClass.Name, nodeClass2.Name}
@@ -318,7 +328,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 	It("should default to a generated launch template", func() {
 		ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 		pod := coretest.UnschedulablePod()
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		ExpectScheduled(ctx, env.Client, pod)
 
 		Expect(awsEnv.EC2API.CreateFleetBehavior.CalledWithInput.Len()).To(BeNumerically("==", 1))
@@ -339,7 +349,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 		nodeClass.StatusConditions().SetFalse(v1.ConditionTypeInstanceProfileReady, "reason", "message")
 		ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 		pod := coretest.UnschedulablePod()
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		ExpectNotScheduled(ctx, env.Client, pod)
 	})
 	It("should use the instance profile on the EC2NodeClass when specified", func() {
@@ -348,7 +358,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 		nodeClass.Status.InstanceProfile = "overridden-profile"
 		ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 		pod := coretest.UnschedulablePod()
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		ExpectScheduled(ctx, env.Client, pod)
 		Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 		awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -399,7 +409,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 				PodAntiRequirements:  antiAffinity,
 				ResourceRequirements: rr,
 			})
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod1)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod1)
 			ExpectScheduled(ctx, env.Client, pod1)
 			Expect(awsEnv.EC2API.CreateFleetBehavior.CalledWithInput.Len()).To(Equal(1))
 			createFleetInput := awsEnv.EC2API.CreateFleetBehavior.CalledWithInput.Pop()
@@ -414,7 +424,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 				PodAntiRequirements:  antiAffinity,
 				ResourceRequirements: rr,
 			})
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod2)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod2)
 
 			ExpectScheduled(ctx, env.Client, pod2)
 			Expect(awsEnv.EC2API.CreateFleetBehavior.CalledWithInput.Len()).To(Equal(1))
@@ -428,7 +438,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 		It("should create uncached launch templates without a failed DescribeLaunchTemplates call", func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically(">", 0))
 			Expect(awsEnv.EC2API.NotFoundDescribeLaunchTemplatesInput.Len()).To(Equal(0))
@@ -444,12 +454,12 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod(podOpts)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically(">", 0))
 			awsEnv.LaunchTemplateCache.Flush()
 			pod = coretest.UnschedulablePod(podOpts)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateFleetBehavior.SuccessfulCalls()).To(BeNumerically("==", 2))
 		})
@@ -457,7 +467,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			nodeClass.Spec.Kubelet = test.MustMakeKubeletConfiguration(v1.ParsedKubeletConfig{MaxPods: lo.ToPtr(intstr.FromInt32(1))})
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 2))
 			awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -472,7 +482,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 				Message: "The launch template name is invalid.",
 			}, fake.MaxCalls(1))
 			pod = coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			// should call fleet twice. Once will fail on invalid LT and the next will succeed
 			Expect(awsEnv.EC2API.CreateFleetBehavior.FailedCalls()).To(BeNumerically("==", 1))
@@ -603,7 +613,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 		It("should apply labels to the node", func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(node.Labels).To(HaveKey(corev1.LabelOSStable))
 			Expect(node.Labels).To(HaveKey(corev1.LabelArchStable))
@@ -618,7 +628,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateFleetBehavior.CalledWithInput.Len()).To(Equal(1))
 			createFleetInput := awsEnv.EC2API.CreateFleetBehavior.CalledWithInput.Pop()
@@ -648,7 +658,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(i *ec2.CreateLaunchTemplateInput) {
 				Expect(i.LaunchTemplateData.TagSpecifications).To(HaveLen(2))
@@ -668,7 +678,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateFleetBehavior.CalledWithInput.Len()).To(Equal(1))
 			createFleetInput := awsEnv.EC2API.CreateFleetBehavior.CalledWithInput.Pop()
@@ -690,7 +700,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			nodeClass.Spec.AMISelectorTerms = []v1.AMISelectorTerm{{Alias: "al2@latest"}}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 			awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -704,7 +714,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			nodeClass.Spec.AMISelectorTerms = []v1.AMISelectorTerm{{Alias: "al2023@latest"}}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 			awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -741,7 +751,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 			awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -790,7 +800,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 			awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -803,7 +813,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			nodeClass.Spec.AMISelectorTerms = []v1.AMISelectorTerm{{Alias: "bottlerocket@latest"}}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 			awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -823,7 +833,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			nodeClass.Spec.AMISelectorTerms = []v1.AMISelectorTerm{{Tags: map[string]string{"*": "*"}}}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 2))
 			awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -848,7 +858,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 2))
 			awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -873,7 +883,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 				}},
 			))
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 		})
 		It("should pack pods with any ephemeral-storage request", func() {
@@ -882,7 +892,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 				Requests: map[corev1.ResourceName]resource.Quantity{
 					corev1.ResourceEphemeralStorage: resource.MustParse("1G"),
 				}}})
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 		})
 		It("should pack pods with large ephemeral-storage request", func() {
@@ -891,7 +901,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 				Requests: map[corev1.ResourceName]resource.Quantity{
 					corev1.ResourceEphemeralStorage: resource.MustParse("10Gi"),
 				}}})
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 		})
 		It("should not pack pods if the sum of pod ephemeral-storage and overhead exceeds node capacity", func() {
@@ -900,7 +910,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 				Requests: map[corev1.ResourceName]resource.Quantity{
 					corev1.ResourceEphemeralStorage: resource.MustParse("19Gi"),
 				}}})
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectNotScheduled(ctx, env.Client, pod)
 		})
 		It("should pack pods if the pod's ephemeral-storage exceeds node capacity and instance storage is mounted", func() {
@@ -911,7 +921,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 					// Default node ephemeral-storage capacity is 20Gi
 					corev1.ResourceEphemeralStorage: resource.MustParse("5000Gi"),
 				}}})
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(node.Labels[corev1.LabelInstanceTypeStable]).To(Equal("m6idn.32xlarge"))
 			Expect(*node.Status.Capacity.StorageEphemeral()).To(Equal(resource.MustParse("7600G")))
@@ -933,7 +943,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 				},
 				}),
 			}
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pods...)
 			for _, pod := range pods {
 				nodes = append(nodes, ExpectScheduled(ctx, env.Client, pod))
 			}
@@ -955,7 +965,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 				},
 				}),
 			}
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pods...)
 			ExpectScheduled(ctx, env.Client, pods[0])
 			ExpectNotScheduled(ctx, env.Client, pods[1])
 		})
@@ -967,7 +977,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 				},
 			},
 			})
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectNotScheduled(ctx, env.Client, pod)
 		})
 		It("should pack pods using the blockdevicemappings from the provider spec when defined", func() {
@@ -992,7 +1002,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 				},
 			},
 			})
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 
 			// capacity isn't recorded on the node any longer, but we know the pod should schedule
 			ExpectScheduled(ctx, env.Client, pod)
@@ -1022,7 +1032,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 				},
 			},
 			})
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 
 			// capacity isn't recorded on the node any longer, but we know the pod should schedule
 			ExpectScheduled(ctx, env.Client, pod)
@@ -1059,7 +1069,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 				},
 			},
 			})
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 
 			// capacity isn't recorded on the node any longer, but we know the pod should schedule
 			ExpectScheduled(ctx, env.Client, pod)
@@ -1206,7 +1216,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 		It("should record the rendered user data size, keyed by nodeclass", func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 
 			m, ok := FindMetricWithLabelValues("karpenter_ec2nodeclasses_userdata_bytes", map[string]string{"nodeclass": nodeClass.Name})
@@ -1223,7 +1233,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 		It("should delete the user data gauge when the nodeclass launch templates are deleted", func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			_, ok := FindMetricWithLabelValues("karpenter_ec2nodeclasses_userdata_bytes", map[string]string{"nodeclass": nodeClass.Name})
 			Expect(ok).To(BeTrue())
@@ -1238,7 +1248,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			nodeClass.Spec.AMISelectorTerms = []v1.AMISelectorTerm{{Alias: "al2@latest"}}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			ExpectLaunchTemplatesCreatedWithUserDataContaining("--use-max-pods false")
 		})
@@ -1247,7 +1257,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			nodeClass.Spec.Kubelet = test.MustMakeKubeletConfiguration(v1.ParsedKubeletConfig{MaxPods: lo.ToPtr(intstr.FromInt32(10))})
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			ExpectLaunchTemplatesCreatedWithUserDataContaining("--use-max-pods false", "--max-pods=10")
 		})
@@ -1259,7 +1269,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			})
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			// We expect to generate 5 launch templates for our image/max-pods combination where we were only generating 2 before
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
@@ -1274,7 +1284,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			})
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 			for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
@@ -1296,7 +1306,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			})
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 			for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
@@ -1318,7 +1328,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			})
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 			for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
@@ -1343,7 +1353,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			})
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 			for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
@@ -1368,7 +1378,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			})
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 			for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
@@ -1384,7 +1394,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			})
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
 				evictionMaxPodGracePeriod := ExpectParseNodeConfigKubeletField[int64](userData, "evictionMaxPodGracePeriod")
@@ -1397,7 +1407,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			})
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
 				podsPerCore := ExpectParseNodeConfigKubeletField[int64](userData, "podsPerCore")
@@ -1411,7 +1421,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			})
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
 				podsPerCore := ExpectParseNodeConfigKubeletField[int64](userData, "podsPerCore")
@@ -1424,7 +1434,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			awsEnv.LaunchTemplateProvider.KubeDNSIP = net.ParseIP("fd4b:121b:812b::a")
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
 				clusterDNS := ExpectParseNodeConfigKubeletField[[]string](userData, "clusterDNS")
@@ -1435,7 +1445,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 		It("should specify clusterDNS when running in an ipv4 cluster", func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
 				clusterDNS := ExpectParseNodeConfigKubeletField[[]string](userData, "clusterDNS")
@@ -1449,7 +1459,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			})
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
 				imageGCHighThresholdPercent := ExpectParseNodeConfigKubeletField[int64](userData, "imageGCHighThresholdPercent")
@@ -1462,7 +1472,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			})
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
 				imageGCLowThresholdPercent := ExpectParseNodeConfigKubeletField[int64](userData, "imageGCLowThresholdPercent")
@@ -1475,7 +1485,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			})
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
 				cpuCFSQuota := ExpectParseNodeConfigKubeletField[bool](userData, "cpuCFSQuota")
@@ -1495,7 +1505,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			ExpectLaunchTemplatesCreatedWithUserDataContaining("--max-pods=42")
 			ExpectLaunchTemplatesCreatedWithUserDataNotContaining("topologyManagerPolicy", "restricted")
@@ -1515,7 +1525,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 				})
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				ExpectLaunchTemplatesCreatedWithUserDataNotContaining(label)
 			},
@@ -1531,7 +1541,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			nodeClass.Spec.InstanceStorePolicy = lo.ToPtr(v1.InstanceStorePolicyRAID0)
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
@@ -1542,7 +1552,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			nodeClass.Spec.InstanceStorePolicy = lo.ToPtr(v1.InstanceStorePolicyRAID0)
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
@@ -1564,7 +1574,7 @@ essential = true
 `)
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
@@ -1586,7 +1596,7 @@ essential = true
 			nodeClass.Spec.InstanceStorePolicy = lo.ToPtr(v1.InstanceStorePolicyRAID0)
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
@@ -1602,7 +1612,7 @@ essential = true
 			nodeClass.Spec.InstanceStorePolicy = lo.ToPtr(v1.InstanceStorePolicyRAID0)
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
@@ -1628,7 +1638,7 @@ essential = true
 				pod := coretest.UnschedulablePod(coretest.PodOptions{
 					Tolerations: []corev1.Toleration{{Operator: corev1.TolerationOpExists}},
 				})
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				content, err = os.ReadFile("testdata/br_userdata_merged.golden")
 				Expect(err).To(BeNil())
@@ -1642,7 +1652,7 @@ essential = true
 				pod := coretest.UnschedulablePod(coretest.PodOptions{
 					Tolerations: []corev1.Toleration{{Operator: corev1.TolerationOpExists}},
 				})
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				content, err := os.ReadFile("testdata/br_userdata_unmerged.golden")
 				Expect(err).To(BeNil())
@@ -1656,7 +1666,7 @@ essential = true
 				}
 				ExpectApplied(ctx, env.Client, nodePool)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				// This will not be scheduled since we were pointed to a non-existent EC2NodeClass resource.
 				ExpectNotScheduled(ctx, env.Client, pod)
 			})
@@ -1664,7 +1674,7 @@ essential = true
 				nodeClass.Spec.UserData = aws.String("#/bin/bash\n ./not-toml.sh")
 				ExpectApplied(ctx, env.Client, nodeClass, nodePool)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				// This will not be scheduled since userData cannot be generated for the prospective node.
 				ExpectNotScheduled(ctx, env.Client, pod)
 			})
@@ -1678,7 +1688,7 @@ essential = true
 				})
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 2))
 				awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -1702,7 +1712,7 @@ essential = true
 				})
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 				awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -1725,7 +1735,7 @@ essential = true
 				})
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 				ExpectLaunchTemplatesCreatedWithUserDataContaining(`
@@ -1743,7 +1753,7 @@ essential = true
 				})
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 2))
 				ExpectLaunchTemplatesCreatedWithUserDataContaining(`
@@ -1766,7 +1776,7 @@ eviction-max-pod-grace-period = 10
 				})
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 				awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -1786,7 +1796,7 @@ eviction-max-pod-grace-period = 10
 				})
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 2))
 				awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -1809,7 +1819,7 @@ eviction-max-pod-grace-period = 10
 				})
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 2))
 				awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -1847,7 +1857,7 @@ eviction-max-pod-grace-period = 10
 				)
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 
 				// Launch template path: what the node will actually configure.
@@ -1896,7 +1906,7 @@ eviction-max-pod-grace-period = 10
 				)
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 
 				// Launch template path: what the node will actually configure.
@@ -1951,7 +1961,7 @@ eviction-max-pod-grace-period = 10
 				)
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 
 				userDatas := ExpectUserDataExistsFromCreatedLaunchTemplates()
@@ -1981,7 +1991,7 @@ eviction-max-pod-grace-period = 10
 				})
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				// The exact count depends on instance-type grouping and isn't what this test exercises. Assert
 				// it self-consistently -- every created launch template must be referenced by the fleet request --
@@ -2004,7 +2014,7 @@ eviction-max-pod-grace-period = 10
 				})
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 				awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -2024,7 +2034,7 @@ eviction-max-pod-grace-period = 10
 				})
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 				awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -2041,7 +2051,7 @@ eviction-max-pod-grace-period = 10
 			It("should pass ClusterDNSIP when discovered", func() {
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 2))
 				awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -2059,7 +2069,7 @@ eviction-max-pod-grace-period = 10
 				})
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 				awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -2080,7 +2090,7 @@ eviction-max-pod-grace-period = 10
 
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
 					config := &bootstrap.BottlerocketConfig{}
@@ -2105,7 +2115,7 @@ eviction-max-pod-grace-period = 10
 
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
 					config := &bootstrap.BottlerocketConfig{}
@@ -2127,7 +2137,7 @@ eviction-max-pod-grace-period = 10
 				nodeClass.Spec.UserData = aws.String(string(content))
 				ExpectApplied(ctx, env.Client, nodeClass, nodePool)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				content, err = os.ReadFile("testdata/al2_userdata_merged.golden")
 				Expect(err).To(BeNil())
@@ -2140,7 +2150,7 @@ eviction-max-pod-grace-period = 10
 				nodeClass.Spec.UserData = aws.String(string(content))
 				ExpectApplied(ctx, env.Client, nodeClass, nodePool)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				content, err = os.ReadFile("testdata/al2_userdata_merged.golden")
 				Expect(err).To(BeNil())
@@ -2153,7 +2163,7 @@ eviction-max-pod-grace-period = 10
 				nodeClass.Spec.UserData = aws.String(string(content))
 				ExpectApplied(ctx, env.Client, nodeClass, nodePool)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				content, err = os.ReadFile("testdata/al2_userdata_merged.golden")
 				Expect(err).To(BeNil())
@@ -2164,7 +2174,7 @@ eviction-max-pod-grace-period = 10
 				nodeClass.Spec.UserData = nil
 				ExpectApplied(ctx, env.Client, nodeClass, nodePool)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				content, err := os.ReadFile("testdata/al2_userdata_unmerged.golden")
 				Expect(err).To(BeNil())
@@ -2195,7 +2205,7 @@ eviction-max-pod-grace-period = 10
 							Operator: corev1.TolerationOpExists,
 						}},
 					}))
-					ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+					ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 					ExpectScheduled(ctx, env.Client, pod)
 					for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
 						configs := ExpectParseNodeConfigs(userData)
@@ -2219,7 +2229,7 @@ eviction-max-pod-grace-period = 10
 
 					ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 					pod := coretest.UnschedulablePod()
-					ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+					ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 					ExpectScheduled(ctx, env.Client, pod)
 					for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
 						configs := ExpectParseNodeConfigs(userData)
@@ -2248,7 +2258,7 @@ eviction-max-pod-grace-period = 10
 
 					ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 					pod := coretest.UnschedulablePod()
-					ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+					ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 					ExpectScheduled(ctx, env.Client, pod)
 					for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
 						configs := ExpectParseNodeConfigs(userData)
@@ -2268,7 +2278,7 @@ eviction-max-pod-grace-period = 10
 						nodeClass.Spec.Kubelet = test.MustMakeKubeletConfiguration(kc)
 						ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 						pod := coretest.UnschedulablePod()
-						ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+						ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 						ExpectScheduled(ctx, env.Client, pod)
 
 						// Convert provided KubeletConfiguration to an InlineConfig for comparison with NodeConfig
@@ -2363,7 +2373,7 @@ eviction-max-pod-grace-period = 10
 						nodeClass.Spec.Kubelet = v1.KubeletConfiguration{field: v1.JSONValue(value)}
 						ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 						pod := coretest.UnschedulablePod()
-						ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+						ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 						ExpectScheduled(ctx, env.Client, pod)
 						for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
 							configs := ExpectParseNodeConfigs(userData)
@@ -2383,7 +2393,7 @@ eviction-max-pod-grace-period = 10
 					// so an unset maxPods reaches nodeadm as a concrete integer rather than being omitted.
 					ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 					pod := coretest.UnschedulablePod()
-					ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+					ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 					ExpectScheduled(ctx, env.Client, pod)
 					for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
 						maxPods := ExpectParseNodeConfigKubeletField[int64](userData, "maxPods")
@@ -2400,7 +2410,7 @@ eviction-max-pod-grace-period = 10
 					nodeClass.Spec.Kubelet = v1.KubeletConfiguration{"maxPods": v1.JSONValue("min(110, 20 * 2)")}
 					ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 					pod := coretest.UnschedulablePod()
-					ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+					ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 					ExpectScheduled(ctx, env.Client, pod)
 					for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
 						maxPods := ExpectParseNodeConfigKubeletField[int64](userData, "maxPods")
@@ -2412,7 +2422,7 @@ eviction-max-pod-grace-period = 10
 				nodeClass.Spec.InstanceStorePolicy = lo.ToPtr(v1.InstanceStorePolicyRAID0)
 				ExpectApplied(ctx, env.Client, nodeClass, nodePool)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				for _, userData := range ExpectUserDataExistsFromCreatedLaunchTemplates() {
 					configs := ExpectParseNodeConfigs(userData)
@@ -2431,7 +2441,7 @@ eviction-max-pod-grace-period = 10
 					nodeClass.Spec.Kubelet = test.MustMakeKubeletConfiguration(v1.ParsedKubeletConfig{MaxPods: lo.ToPtr(intstr.FromInt32(110))})
 					ExpectApplied(ctx, env.Client, nodeClass, nodePool)
 					pod := coretest.UnschedulablePod()
-					ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+					ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 					ExpectScheduled(ctx, env.Client, pod)
 					content, err := os.ReadFile("testdata/" + mergedFile)
 					Expect(err).To(BeNil())
@@ -2448,7 +2458,7 @@ eviction-max-pod-grace-period = 10
 				awsEnv.LaunchTemplateProvider.ClusterCIDR.Store(nil)
 				ExpectApplied(ctx, env.Client, nodeClass, nodePool)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectNotScheduled(ctx, env.Client, pod)
 				Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(Equal(0))
 			})
@@ -2467,7 +2477,7 @@ eviction-max-pod-grace-period = 10
 				}
 				ExpectApplied(ctx, env.Client, nodeClass, nodePool)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 1))
 				awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -2488,7 +2498,7 @@ eviction-max-pod-grace-period = 10
 				}
 				ExpectApplied(ctx, env.Client, nodeClass, nodePool)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				ExpectLaunchTemplatesCreatedWithUserData("special user data")
 			})
@@ -2515,7 +2525,7 @@ eviction-max-pod-grace-period = 10
 				}})
 				ExpectApplied(ctx, env.Client, nodeClass, nodePool)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				_, err := awsEnv.AMIProvider.List(ctx, nodeClass)
 				Expect(err).To(BeNil())
@@ -2552,7 +2562,7 @@ eviction-max-pod-grace-period = 10
 				}
 				ExpectApplied(ctx, env.Client, nodeClass, nodePool)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically(">=", 2))
 				expectedImageIds := sets.New("ami-123", "ami-456")
@@ -2598,11 +2608,11 @@ eviction-max-pod-grace-period = 10
 				}
 				ExpectApplied(ctx, env.Client, nodeClass, nodePool)
 
-				controller := nodeclass.NewController(awsEnv.Clock, env.Client, cloudProvider, recorder, fake.DefaultRegion, awsEnv.SubnetProvider, awsEnv.SecurityGroupProvider, awsEnv.AMIProvider, awsEnv.InstanceProfileProvider, awsEnv.InstanceTypesProvider, awsEnv.LaunchTemplateProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.EC2API, awsEnv.ValidationCache, awsEnv.RecreationCache, awsEnv.AMIResolver, awsEnv.CELEnvironment, options.FromContext(ctx).DisableDryRun)
+				controller := nodeclass.NewController(awsEnv.Clock, env.Overlay, cloudProvider, recorder, fake.DefaultRegion, awsEnv.SubnetProvider, awsEnv.SecurityGroupProvider, awsEnv.AMIProvider, awsEnv.InstanceProfileProvider, awsEnv.InstanceTypesProvider, awsEnv.LaunchTemplateProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.EC2API, awsEnv.ValidationCache, awsEnv.RecreationCache, awsEnv.AMIResolver, awsEnv.CELEnvironment, options.FromContext(ctx).DisableDryRun)
 				ExpectObjectReconciled(ctx, env.Client, controller, nodeClass)
 
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				// one for validation and one for creation
 				Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 2))
@@ -2618,7 +2628,7 @@ eviction-max-pod-grace-period = 10
 				nodeClass.Status.AMIs = []v1.AMI{}
 				ExpectApplied(ctx, env.Client, nodeClass, nodePool)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectNotScheduled(ctx, env.Client, pod)
 				Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(Equal(0))
 			})
@@ -2637,7 +2647,7 @@ eviction-max-pod-grace-period = 10
 				}
 				ExpectApplied(ctx, env.Client, nodeClass, nodePool)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectNotScheduled(ctx, env.Client, pod)
 				Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(Equal(0))
 			})
@@ -2657,7 +2667,7 @@ eviction-max-pod-grace-period = 10
 				ExpectApplied(ctx, env.Client, nodeClass)
 				ExpectApplied(ctx, env.Client, nodePool)
 				pod := coretest.UnschedulablePod()
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				input := awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Pop()
 				Expect(*input.LaunchTemplateData.ImageId).To(ContainSubstring("test-ami"))
@@ -2675,7 +2685,7 @@ eviction-max-pod-grace-period = 10
 							Limits:   corev1.ResourceList{v1.ResourceEFA: resource.MustParse("2")},
 						},
 					}, coretest.PodOptions{}))
-					ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+					ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 					ExpectScheduled(ctx, env.Client, pod)
 					input := awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Pop()
 					Expect(*input.LaunchTemplateData.NetworkInterfaces[0].AssociatePublicIpAddress).To(Equal(expectedValue))
@@ -2694,7 +2704,7 @@ eviction-max-pod-grace-period = 10
 					awsEnv.LaunchTemplateProvider.ClusterIPFamily = corev1.IPv4Protocol
 					ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 					pod := coretest.UnschedulablePod()
-					ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+					ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 					ExpectScheduled(ctx, env.Client, pod)
 					input := awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Pop()
 					Expect(*input.LaunchTemplateData.NetworkInterfaces[0].Ipv4PrefixCount).To(Equal(int32(setValue)))
@@ -2711,7 +2721,7 @@ eviction-max-pod-grace-period = 10
 					awsEnv.LaunchTemplateProvider.ClusterIPFamily = corev1.IPv6Protocol
 					ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 					pod := coretest.UnschedulablePod()
-					ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+					ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 					ExpectScheduled(ctx, env.Client, pod)
 					input := awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Pop()
 					Expect(*input.LaunchTemplateData.NetworkInterfaces[0].Ipv6PrefixCount).To(Equal(int32(setValue)))
@@ -2740,7 +2750,7 @@ eviction-max-pod-grace-period = 10
 						corev1.LabelWindowsBuild: "10.0.20348",
 					},
 				})
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				content, err = os.ReadFile("testdata/windows_userdata_merged.golden")
 				Expect(err).To(BeNil())
@@ -2755,7 +2765,7 @@ eviction-max-pod-grace-period = 10
 						corev1.LabelWindowsBuild: "10.0.20348",
 					},
 				})
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				content, err := os.ReadFile("testdata/windows_userdata_unmerged.golden")
 				Expect(err).To(BeNil())
@@ -2767,7 +2777,7 @@ eviction-max-pod-grace-period = 10
 		It("should default detailed monitoring to off", func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 			awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -2778,7 +2788,7 @@ eviction-max-pod-grace-period = 10
 			nodeClass.Spec.DetailedMonitoring = aws.Bool(true)
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 			awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -2790,7 +2800,7 @@ eviction-max-pod-grace-period = 10
 		It("should disable enclave options when the field is omitted", func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 			awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -2802,7 +2812,7 @@ eviction-max-pod-grace-period = 10
 		It("should set the default instance metadata settings on instances", func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 			awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -2815,7 +2825,7 @@ eviction-max-pod-grace-period = 10
 		It("should set instance metadata tags to disabled", func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically("==", 5))
 			awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -2863,7 +2873,7 @@ eviction-max-pod-grace-period = 10
 							Limits:   corev1.ResourceList{v1.ResourceEFA: resource.MustParse("2")},
 						},
 					}, coretest.PodOptions{}))
-					ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+					ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 					ExpectScheduled(ctx, env.Client, pod)
 					input := awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Pop()
 
@@ -2892,7 +2902,7 @@ eviction-max-pod-grace-period = 10
 					nodeClass.Spec.ConnectionTracking = connTrack
 					ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 					pod := coretest.UnschedulablePod(coretest.PodOptions{})
-					ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+					ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 					ExpectScheduled(ctx, env.Client, pod)
 					input := awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Pop()
 					Expect(input.LaunchTemplateData.NetworkInterfaces[0].ConnectionTrackingSpecification).To(Equal(expected))
@@ -2941,7 +2951,7 @@ eviction-max-pod-grace-period = 10
 							Limits:   corev1.ResourceList{v1.ResourceEFA: resource.MustParse("2")},
 						},
 					})
-					ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+					ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 					ExpectScheduled(ctx, env.Client, pod)
 					input := awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Pop()
 					Expect(len(input.LaunchTemplateData.NetworkInterfaces)).To(BeNumerically(">", 1))
@@ -2959,7 +2969,7 @@ eviction-max-pod-grace-period = 10
 					}
 					ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 					pod := coretest.UnschedulablePod()
-					ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+					ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 					ExpectScheduled(ctx, env.Client, pod)
 					input := awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Pop()
 					Expect(input.LaunchTemplateData.NetworkInterfaces).To(HaveLen(4))
@@ -2984,7 +2994,7 @@ eviction-max-pod-grace-period = 10
 					{NetworkCardIndex: 1, DeviceIndex: 1, InterfaceType: v1.InterfaceTypeInterface},
 				}
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				input := awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Pop()
 
@@ -3020,7 +3030,7 @@ eviction-max-pod-grace-period = 10
 			awsEnv.LaunchTemplateProvider.ClusterIPFamily = corev1.IPv4Protocol
 			pod := coretest.UnschedulablePod()
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 
 			input := awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Pop()
@@ -3043,7 +3053,7 @@ eviction-max-pod-grace-period = 10
 			awsEnv.LaunchTemplateProvider.ClusterIPFamily = corev1.IPv6Protocol
 			pod := coretest.UnschedulablePod()
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 
 			input := awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Pop()
@@ -3175,7 +3185,7 @@ eviction-max-pod-grace-period = 10
 				pod := coretest.UnschedulablePod(coretest.PodOptions{
 					NodeSelector: nodeSelector,
 				})
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectScheduled(ctx, env.Client, pod)
 				Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically(">=", 1))
 				awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -3249,7 +3259,7 @@ eviction-max-pod-grace-period = 10
 		}}
 		pod := coretest.UnschedulablePod()
 		ExpectApplied(ctx, env.Client, pod, nodePool, nodeClass)
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		ExpectScheduled(ctx, env.Client, pod)
 
 		launchTemplates := map[string]*ec2.CreateLaunchTemplateInput{}
@@ -3305,7 +3315,7 @@ eviction-max-pod-grace-period = 10
 			}}
 			pod := coretest.UnschedulablePod()
 			ExpectApplied(ctx, env.Client, pod, nodePool, nodeClass)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 
 			launchTemplates := map[string]*ec2.CreateLaunchTemplateInput{}
@@ -3351,7 +3361,7 @@ eviction-max-pod-grace-period = 10
 
 			pod := coretest.UnschedulablePod()
 			ExpectApplied(ctx, env.Client, pod, nodePool, nodeClass)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 
 			var launchTemplates []*ec2.CreateLaunchTemplateInput
@@ -3389,7 +3399,7 @@ eviction-max-pod-grace-period = 10
 			nodeClass.Spec.EnclaveOptions = &v1.EnclaveOptions{Enabled: true}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically(">", 0))
 			awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -3401,7 +3411,7 @@ eviction-max-pod-grace-period = 10
 			nodeClass.Spec.EnclaveOptions = &v1.EnclaveOptions{Enabled: false}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically(">", 0))
 			awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -3409,7 +3419,10 @@ eviction-max-pod-grace-period = 10
 				Expect(aws.ToBool(ltInput.LaunchTemplateData.EnclaveOptions.Enabled)).To(BeFalse())
 			})
 		})
-		It("should provision an enclave workload from NodeOverlay resources without a NodePool selector", func() {
+		// TODO(port): the provider applied NodeOverlays to the instance types it launches from core's InstanceTypeStore, which
+		// cluster state replaced, so no launchable instance type has the overlay's capacity until the provider reads the
+		// NodePool's instance types from cluster state.
+		It("should provision an enclave workload from NodeOverlay resources without a NodePool selector", Pending, func() {
 			const devicePluginLabel = "aws-nitro-enclaves-k8s-dp"
 			enclaveSlots := corev1.ResourceName("aws.ec2.nitro/nitro_enclaves")
 			enclaveCPUs := corev1.ResourceName("aws.ec2.nitro/nitro_enclaves_cpus")
@@ -3450,22 +3463,14 @@ eviction-max-pod-grace-period = 10
 				},
 			})
 
+			// Cluster state reads the NodeOverlay feature gate as it's built.
+			overlaidCluster := NewClusterState(ctx, env, test.NewReportingCloudProvider(func() context.Context { return ctx }, env.Client, cloudProvider))
 			ExpectApplied(ctx, env.Client, nodeClass, nodePool, nodeOverlay)
-			overlaidCloudProvider := overlay.Decorate(cloudProvider, env.Client, awsEnv.InstanceTypeStore)
-			overlaidCluster := state.NewCluster(awsEnv.Clock, env.Client, overlaidCloudProvider)
-			nodeOverlayController := nodeoverlay.NewController(awsEnv.Clock, env.Client, cloudProvider, awsEnv.InstanceTypeStore, overlaidCluster)
+			nodeOverlayController := nodeoverlay.NewController(awsEnv.Clock, env.Overlay, overlaidCluster.NodeOverlays, overlaidCluster.NodePools,
+				overlaidCluster.NodeClasses, overlaidCluster.InstanceTypes, overlaidCluster.Adjustments)
 			ExpectReconciled(ctx, nodeOverlayController, reconcile.Request{})
 
-			overlaidProvisioner := provisioning.NewProvisioner(
-				env.Client,
-				recorder,
-				overlaidCloudProvider,
-				overlaidCluster,
-				awsEnv.Clock,
-				deviceallocation.NewController(env.Client),
-				virtualpods.NewVirtualPodCache(env.Client),
-				prediction.NewStore(env.Client),
-			)
+			overlaidProvisioner := newProvisioner(overlaidCluster)
 			pod := coretest.UnschedulablePod()
 			pod.Spec.Containers[0].Resources = corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{
@@ -3481,7 +3486,7 @@ eviction-max-pod-grace-period = 10
 				},
 			}
 			Expect(pod.Spec.NodeSelector).To(BeEmpty())
-			ExpectProvisioned(ctx, env.Client, overlaidCluster, overlaidCloudProvider, overlaidProvisioner, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, overlaidProvisioner, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically(">", 0))

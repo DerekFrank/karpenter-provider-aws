@@ -88,8 +88,8 @@ var _ = BeforeSuite(func() {
 	env = coretest.NewEnvironment(coretest.WithCRDs(apis.CRDs...), coretest.WithCRDs(v1alpha1.CRDs...), coretest.WithFieldIndexers(coretest.NodeProviderIDFieldIndexer(ctx)))
 	awsEnv = test.NewEnvironment(ctx, env)
 	cloudProvider = cloudprovider.New(awsEnv.InstanceTypesProvider, awsEnv.InstanceProvider, events.NewRecorder(&record.FakeRecorder{}),
-		env.Client, awsEnv.AMIProvider, awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.InstanceTypeStore, lo.ToPtr(""))
-	controller = instancestatus.NewController(env.Client, awsEnv.Clock, cloudProvider, awsEnv.InstanceStatusProvider)
+		env.Overlay, awsEnv.AMIProvider, awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, lo.ToPtr(""))
+	controller = instancestatus.NewController(env.Overlay, awsEnv.Clock, cloudProvider, awsEnv.InstanceStatusProvider)
 })
 
 var _ = AfterSuite(func() {
@@ -237,7 +237,7 @@ var _ = Describe("InstanceStatus", func() {
 			ExpectApplied(ctx, env.Client, nc, n)
 		}
 		patches := &atomic.Int32{}
-		forbidden := instancestatus.NewController(forbiddenStatusClient{Client: env.Client, patches: patches}, awsEnv.Clock, cloudProvider, awsEnv.InstanceStatusProvider)
+		forbidden := instancestatus.NewController(forbiddenStatusClient{Client: env.Overlay, patches: patches}, awsEnv.Clock, cloudProvider, awsEnv.InstanceStatusProvider)
 		Expect(ExpectSingletonReconcileFailed(ctx, forbidden)).To(MatchError(ContainSubstring("forbidden")))
 		Expect(patches.Load()).To(BeNumerically("<=", 10))
 	})

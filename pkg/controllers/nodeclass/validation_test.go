@@ -56,7 +56,7 @@ var _ = Describe("NodeClass Validation Status Controller", func() {
 	Context("Preconditions", func() {
 		var reconciler *nodeclass.Validation
 		BeforeEach(func() {
-			reconciler = nodeclass.NewValidationReconciler(env.Clock, env.Client, cloudProvider, awsEnv.EC2API, awsEnv.AMIResolver, awsEnv.InstanceTypesProvider, awsEnv.LaunchTemplateProvider, awsEnv.ValidationCache, awsEnv.CELEnvironment, options.FromContext(ctx).DisableDryRun)
+			reconciler = nodeclass.NewValidationReconciler(env.Clock, env.Overlay, cloudProvider, awsEnv.EC2API, awsEnv.AMIResolver, awsEnv.InstanceTypesProvider, awsEnv.LaunchTemplateProvider, awsEnv.ValidationCache, awsEnv.CELEnvironment, options.FromContext(ctx).DisableDryRun)
 			for _, cond := range []string{
 				v1.ConditionTypeAMIsReady,
 				v1.ConditionTypeInstanceProfileReady,
@@ -533,7 +533,7 @@ var _ = Describe("NodeClass Validation Status Controller", func() {
 		It("should requeue instead of marking the NodeClass invalid when the instance-type cache is transiently empty", func() {
 			// Simulate the instance-type cache not yet being hydrated (e.g. before the first UpdateInstanceTypes
 			// refresh completes on startup). A valid expression should not be terminally failed in this case.
-			reconciler := nodeclass.NewValidationReconciler(env.Clock, env.Client, cloudProvider, awsEnv.EC2API, awsEnv.AMIResolver, awsEnv.InstanceTypesProvider, awsEnv.LaunchTemplateProvider, awsEnv.ValidationCache, awsEnv.CELEnvironment, options.FromContext(ctx).DisableDryRun)
+			reconciler := nodeclass.NewValidationReconciler(env.Clock, env.Overlay, cloudProvider, awsEnv.EC2API, awsEnv.AMIResolver, awsEnv.InstanceTypesProvider, awsEnv.LaunchTemplateProvider, awsEnv.ValidationCache, awsEnv.CELEnvironment, options.FromContext(ctx).DisableDryRun)
 			for _, cond := range []string{
 				v1.ConditionTypeAMIsReady,
 				v1.ConditionTypeInstanceProfileReady,
@@ -1017,7 +1017,7 @@ var _ = Describe("NodeClass Validation Status Controller", func() {
 	It("should pass validation when the validation controller is disabled", func() {
 		controller = nodeclass.NewController(
 			awsEnv.Clock,
-			env.Client,
+			env.Overlay,
 			cloudProvider,
 			events.NewRecorder(&record.FakeRecorder{}),
 			fake.DefaultRegion,

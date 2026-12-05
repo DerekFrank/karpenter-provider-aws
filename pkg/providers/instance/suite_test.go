@@ -78,7 +78,7 @@ var _ = BeforeSuite(func() {
 	ctx = options.ToContext(ctx, test.Options())
 	awsEnv = test.NewEnvironment(ctx, env)
 	cloudProvider = cloudprovider.New(awsEnv.InstanceTypesProvider, awsEnv.InstanceProvider, events.NewRecorder(&record.FakeRecorder{}),
-		env.Client, awsEnv.AMIProvider, awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.InstanceTypeStore, lo.ToPtr(""))
+		env.Overlay, awsEnv.AMIProvider, awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, lo.ToPtr(""))
 })
 
 var _ = AfterSuite(func() {
@@ -151,7 +151,7 @@ var _ = Describe("InstanceProvider", func() {
 		}
 		ExpectApplied(ctx, env.Client, nodeClaim, nodePool, nodeClass)
 		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-		instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 
 		instance, err := awsEnv.InstanceProvider.Create(ctx, nodeClass, nodeClaim, nil, instanceTypes)
@@ -169,7 +169,7 @@ var _ = Describe("InstanceProvider", func() {
 			{CapacityType: karpv1.CapacityTypeSpot, InstanceType: "m5.xlarge", Zone: "test-zone-1a"},
 			{CapacityType: karpv1.CapacityTypeSpot, InstanceType: "m5.xlarge", Zone: "test-zone-1b"},
 		})
-		instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 
 		// Filter down to a single instance type
@@ -190,7 +190,7 @@ var _ = Describe("InstanceProvider", func() {
 			test.GetSubnetsFromZone("test-zone-1b", nodeClass.ZoneInfo()), karpv1.CapacityTypeOnDemand)).To(BeFalse())
 
 		// Try creating again for on-demand
-		instanceTypes, err = cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err = test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 
 		// Filter down to a single instance type
@@ -222,7 +222,7 @@ var _ = Describe("InstanceProvider", func() {
 		}
 		ExpectApplied(ctx, env.Client, nodeClaim, nodePool, nodeClass)
 		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-		instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 		it, ok := lo.Find(instanceTypes, func(i *corecloudprovider.InstanceType) bool { return i.Name == "m5.xlarge" })
 		Expect(ok).To(BeTrue())
@@ -280,7 +280,7 @@ var _ = Describe("InstanceProvider", func() {
 				},
 			},
 		})
-		instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 
 		// Filter down to a single instance type
@@ -319,7 +319,7 @@ var _ = Describe("InstanceProvider", func() {
 			ExpectApplied(ctx, env.Client, nodeClaim, nodePool, nodeClass)
 			nodeClass = ExpectExists(ctx, env.Client, nodeClass)
 			awsEnv.EC2API.CreateFleetBehavior.Output.Set(output)
-			instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			instance, err := awsEnv.InstanceProvider.Create(ctx, nodeClass, nodeClaim, nil, instanceTypes)
@@ -375,7 +375,7 @@ var _ = Describe("InstanceProvider", func() {
 				},
 			}},
 		})
-		instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 
 		instance, err := awsEnv.InstanceProvider.Create(ctx, nodeClass, nodeClaim, nil, instanceTypes)
@@ -404,7 +404,7 @@ var _ = Describe("InstanceProvider", func() {
 				},
 			},
 		})
-		instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 
 		// Filter down to a single instance type
@@ -445,7 +445,7 @@ var _ = Describe("InstanceProvider", func() {
 				},
 			},
 		})
-		instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 
 		// Filter down to a single instance type
@@ -503,7 +503,7 @@ var _ = Describe("InstanceProvider", func() {
 		)
 		ExpectApplied(ctx, env.Client, nodeClaim, nodePool, nodeClass)
 
-		instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 		instance, err := awsEnv.InstanceProvider.Create(ctx, nodeClass, nodeClaim, nil, instanceTypes)
 		Expect(corecloudprovider.IsInsufficientCapacityError(err)).To(BeTrue())
@@ -578,7 +578,7 @@ var _ = Describe("InstanceProvider", func() {
 			},
 		})
 
-		instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 
 		// Keep it deterministic
@@ -627,7 +627,7 @@ var _ = Describe("InstanceProvider", func() {
 			},
 		})
 
-		instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 
 		// reason is the canonical classification from awserrors.ToReasonMessage.
@@ -671,7 +671,7 @@ var _ = Describe("InstanceProvider", func() {
 			},
 		})
 
-		instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 
 		// An unrecognized code falls through to the generic "LaunchFailed" reason, and the
@@ -814,7 +814,7 @@ var _ = Describe("InstanceProvider", func() {
 					}
 				}),
 			})
-			instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			// We expect to treat that error as an ICE
@@ -918,7 +918,7 @@ var _ = Describe("InstanceProvider", func() {
 				},
 			},
 		})
-		instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 		instance, err := awsEnv.InstanceProvider.Create(ctx, nodeClass, nodeClaim, nil, instanceTypes)
 		Expect(corecloudprovider.IsInsufficientCapacityError(err)).To(BeTrue())
@@ -969,7 +969,7 @@ var _ = Describe("InstanceProvider", func() {
 		}
 		ExpectApplied(ctx, env.Client, nodeClaim, nodePool, nodeClass)
 		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-		instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 
 		_, err = awsEnv.InstanceProvider.Create(ctx, nodeClass, nodeClaim, nil, instanceTypes)
@@ -992,7 +992,7 @@ var _ = Describe("InstanceProvider", func() {
 		}
 		ExpectApplied(ctx, env.Client, nodeClaim, nodePool, nodeClass)
 		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-		instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 
 		_, err = awsEnv.InstanceProvider.Create(ctx, nodeClass, nodeClaim, nil, instanceTypes)
@@ -1016,7 +1016,7 @@ var _ = Describe("InstanceProvider", func() {
 		}
 		ExpectApplied(ctx, env.Client, nodeClaim, nodePool, nodeClass)
 		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-		instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 
 		_, err = awsEnv.InstanceProvider.Create(ctx, nodeClass, nodeClaim, nil, instanceTypes)
@@ -1039,7 +1039,7 @@ var _ = Describe("InstanceProvider", func() {
 		}
 		ExpectApplied(ctx, env.Client, nodeClaim, nodePool, nodeClass)
 		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-		instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 
 		_, err = awsEnv.InstanceProvider.Create(ctx, nodeClass, nodeClaim, nil, instanceTypes)
@@ -1056,7 +1056,7 @@ var _ = Describe("InstanceProvider", func() {
 				nodeClass.Spec.NetworkInterfaces = networkInterfaces
 				ExpectApplied(ctx, env.Client, nodeClaim, nodePool, nodeClass)
 				nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-				instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+				instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 				Expect(err).ToNot(HaveOccurred())
 
 				instanceTypes = lo.Filter(instanceTypes, func(i *corecloudprovider.InstanceType, _ int) bool {
@@ -1093,7 +1093,7 @@ var _ = Describe("InstanceProvider", func() {
 			})
 			ExpectApplied(ctx, env.Client, nodeClaim, nodePool, nodeClass)
 			nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-			instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			instanceTypes = lo.Filter(instanceTypes, func(i *corecloudprovider.InstanceType, _ int) bool {
@@ -1112,7 +1112,7 @@ var _ = Describe("InstanceProvider", func() {
 			}
 			ExpectApplied(ctx, env.Client, nodeClaim, nodePool, nodeClass)
 			nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-			instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			instanceTypes = lo.Filter(instanceTypes, func(i *corecloudprovider.InstanceType, _ int) bool {
@@ -1127,7 +1127,7 @@ var _ = Describe("InstanceProvider", func() {
 		It("should set EFACount to 0 when no EFA is configured", func() {
 			ExpectApplied(ctx, env.Client, nodeClaim, nodePool, nodeClass)
 			nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-			instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			createdInstance, err := awsEnv.InstanceProvider.Create(ctx, nodeClass, nodeClaim, nil, instanceTypes)
@@ -1142,7 +1142,7 @@ var _ = Describe("InstanceProvider", func() {
 				}
 				ExpectApplied(ctx, env.Client, nodeClaim, nodePool, nodeClass)
 				nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-				instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+				instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 				Expect(err).ToNot(HaveOccurred())
 				instanceTypes = lo.Filter(instanceTypes, func(i *corecloudprovider.InstanceType, _ int) bool {
 					return i.Name == "g4dn.8xlarge"
@@ -1412,7 +1412,7 @@ var _ = Describe("InstanceProvider", func() {
 		It("should restrict fleet overrides to matching zone when Zone is set", func() {
 			ExpectApplied(ctx, env.Client, nodeClaim, nodePool, nodeClass)
 			nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-			instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			mockLTProvider.launchTemplates = []*launchtemplate.LaunchTemplate{
@@ -1446,7 +1446,7 @@ var _ = Describe("InstanceProvider", func() {
 		It("should return error when Zone has no matching subnet", func() {
 			ExpectApplied(ctx, env.Client, nodeClaim, nodePool, nodeClass)
 			nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-			instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			mockLTProvider.launchTemplates = []*launchtemplate.LaunchTemplate{
@@ -1460,7 +1460,7 @@ var _ = Describe("InstanceProvider", func() {
 		It("should use all subnets when Zone is empty", func() {
 			ExpectApplied(ctx, env.Client, nodeClaim, nodePool, nodeClass)
 			nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-			instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			mockLTProvider.launchTemplates = []*launchtemplate.LaunchTemplate{

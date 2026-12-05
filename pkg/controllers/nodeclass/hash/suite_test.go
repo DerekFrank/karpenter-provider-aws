@@ -61,7 +61,7 @@ var _ = BeforeSuite(func() {
 	ctx = options.ToContext(ctx, test.Options())
 	awsEnv = test.NewEnvironment(ctx, env)
 
-	hashController = hash.NewController(env.Client, caBundle)
+	hashController = hash.NewController(env.Overlay, caBundle)
 })
 
 var _ = AfterSuite(func() {
@@ -152,7 +152,7 @@ var _ = Describe("NodeClass Hash Controller", func() {
 
 		// Simulate a CA bundle change by creating a new controller with a different CA bundle
 		newCABundle := lo.ToPtr("new-ca-bundle")
-		newHashController := hash.NewController(env.Client, newCABundle)
+		newHashController := hash.NewController(env.Overlay, newCABundle)
 
 		ExpectObjectReconciled(ctx, env.Client, newHashController, nodeClass)
 		nodeClass = ExpectExists(ctx, env.Client, nodeClass)

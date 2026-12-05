@@ -52,14 +52,14 @@ import (
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	karpv1alpha1 "sigs.k8s.io/karpenter/pkg/apis/v1alpha1"
 	corecloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
+	karpentercluster "sigs.k8s.io/karpenter/pkg/cluster"
+	"sigs.k8s.io/karpenter/pkg/cluster/prediction"
+	"sigs.k8s.io/karpenter/pkg/cluster/virtualpods"
 	"sigs.k8s.io/karpenter/pkg/controllers/dynamicresources/deviceallocation"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
-	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 	coreoptions "sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
-	"sigs.k8s.io/karpenter/pkg/state/prediction"
-	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
 	coretest "sigs.k8s.io/karpenter/pkg/test"
 
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
@@ -84,7 +84,7 @@ var env *coretest.Environment
 var awsEnv *test.Environment
 var fakeClock *clock.FakeClock
 var prov *provisioning.Provisioner
-var cluster *state.Cluster
+var cs karpentercluster.State
 var cloudProvider *cloudprovider.CloudProvider
 
 func TestAWS(t *testing.T) {
@@ -100,9 +100,7 @@ var _ = BeforeSuite(func() {
 	awsEnv = test.NewEnvironment(ctx, env)
 	fakeClock = &clock.FakeClock{}
 	cloudProvider = cloudprovider.New(awsEnv.InstanceTypesProvider, awsEnv.InstanceProvider, events.NewRecorder(&record.FakeRecorder{}),
-		env.Client, awsEnv.AMIProvider, awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.InstanceTypeStore, lo.ToPtr(""))
-	cluster = state.NewCluster(fakeClock, env.Client, cloudProvider)
-	prov = provisioning.NewProvisioner(env.Client, events.NewRecorder(&record.FakeRecorder{}), cloudProvider, cluster, fakeClock, deviceallocation.NewController(env.Client), virtualpods.NewVirtualPodCache(env.Client), prediction.NewStore(env.Client))
+		env.Overlay, awsEnv.AMIProvider, awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, lo.ToPtr(""))
 })
 
 var _ = AfterSuite(func() {
@@ -112,8 +110,11 @@ var _ = AfterSuite(func() {
 var _ = BeforeEach(func() {
 	ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{FeatureGates: coretest.FeatureGates{ReservedCapacity: lo.ToPtr(true)}}))
 	ctx = options.ToContext(ctx, test.Options())
-	cluster.Reset()
 	awsEnv.Reset()
+	cs = NewClusterState(ctx, env, test.NewReportingCloudProvider(func() context.Context { return ctx }, env.Client, cloudProvider))
+	prov = provisioning.NewProvisioner(env.Overlay, events.NewRecorder(&record.FakeRecorder{}), cloudProvider, cs.NodeClaims, cs.Nodes, cs.Pods, cs.Cluster,
+		cs.PodsByNode, cs.PodsByDaemonSet, cs.InstanceTypes, cs.NodeClasses, cs.NodePools, cs.CapacityQuotas, fakeClock, deviceallocation.NewController(env.Overlay),
+		virtualpods.NewVirtualPodCache(env.Overlay), prediction.NewStore(env.Overlay), cs.Nomination, cs.BufferPods, cs.PodScheduling)
 })
 
 var _ = AfterEach(func() {
@@ -289,7 +290,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 		for key, value := range nodeSelector {
 			pods = append(pods, coretest.UnschedulablePod(coretest.PodOptions{NodeSelector: map[string]string{key: value}}))
 		}
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pods...)
 		for _, pod := range pods {
 			ExpectScheduled(ctx, env.Client, pod)
 		}
@@ -353,7 +354,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				)).UnsortedList(), lo.Keys(karpv1.NormalizedLabels)...)))
 
 		pod := coretest.UnschedulablePod(coretest.PodOptions{NodeSelector: nodeSelector})
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		ExpectScheduled(ctx, env.Client, pod)
 	})
 	It("should support instance type labels with accelerator", func() {
@@ -414,7 +415,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 		Expect(lo.Keys(nodeSelector)).To(ContainElements(expectedLabels))
 
 		pod := coretest.UnschedulablePod(coretest.PodOptions{NodeSelector: nodeSelector})
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		ExpectScheduled(ctx, env.Client, pod)
 	})
 	It("should advertise nvidia.com/gpu.present on exactly the instance types with NVIDIA GPU capacity", func() {
@@ -447,7 +448,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 		pod := coretest.UnschedulablePod(coretest.PodOptions{NodeSelector: map[string]string{v1.LabelNvidiaGPUPresent: "true"}})
 		// The control pod proves the NodePool can launch m5.large, so the GPU pod stays pending because of the label.
 		control := coretest.UnschedulablePod()
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod, control)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod, control)
 		ExpectScheduled(ctx, env.Client, control)
 		ExpectNotScheduled(ctx, env.Client, pod)
 	})
@@ -462,7 +463,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				Limits:   corev1.ResourceList{v1.ResourceAWSPodENI: resource.MustParse("1")},
 			},
 		})
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		ExpectNotScheduled(ctx, env.Client, pod)
 	})
 	It("should order the instance types by price and only consider the cheapest ones", func() {
@@ -482,9 +483,9 @@ var _ = Describe("InstanceTypeProvider", func() {
 				Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
 			},
 		})
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		ExpectScheduled(ctx, env.Client, pod)
-		its, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		its, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).To(BeNil())
 		// Order all the instances by their price
 		// We need some way to deterministically order them if their prices match
@@ -543,10 +544,10 @@ var _ = Describe("InstanceTypeProvider", func() {
 				Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
 			},
 		})
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		ExpectScheduled(ctx, env.Client, pod)
 
-		its, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		its, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).To(BeNil())
 		// Order all the instances by their price
 		// We need some way to deterministically order them if their prices match
@@ -601,7 +602,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 		})
 
 		// Check if pods are scheduled and if CreateFleet has the expensive instance-types.
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		ExpectScheduled(ctx, env.Client, pod)
 		Expect(awsEnv.EC2API.CreateFleetBehavior.CalledWithInput.Len()).To(Equal(1))
 		call := awsEnv.EC2API.CreateFleetBehavior.CalledWithInput.Pop()
@@ -623,7 +624,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
 			},
 		})
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		ExpectScheduled(ctx, env.Client, pod)
 
 		Expect(awsEnv.EC2API.CreateFleetBehavior.CalledWithInput.Len()).To(Equal(1))
@@ -642,7 +643,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
 			},
 		})
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		ExpectScheduled(ctx, env.Client, pod)
 
 		Expect(awsEnv.EC2API.CreateFleetBehavior.CalledWithInput.Len()).To(Equal(1))
@@ -669,7 +670,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
 			},
 		})
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		ExpectScheduled(ctx, env.Client, pod)
 	})
 	It("should launch vpc.amazonaws.com/pod-eni on a compatible instance type", func() {
@@ -680,7 +681,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				Limits:   corev1.ResourceList{v1.ResourceAWSPodENI: resource.MustParse("1")},
 			},
 		})
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		node := ExpectScheduled(ctx, env.Client, pod)
 		Expect(node.Labels).To(HaveKey(corev1.LabelInstanceTypeStable))
 		supportsPodENI := func() bool {
@@ -696,7 +697,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				v1.LabelInstanceCapabilityFlex: "true",
 			},
 		})
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		node := ExpectScheduled(ctx, env.Client, pod)
 		Expect(node.Labels).To(HaveKeyWithValue(v1.LabelInstanceCapabilityFlex, "true"))
 		Expect(node.Labels).To(HaveKeyWithValue(corev1.LabelInstanceTypeStable, MatchRegexp(".*flex.*")))
@@ -713,7 +714,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				v1.LabelInstanceCapabilityFlex: "true",
 			},
 		})
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		ExpectNotScheduled(ctx, env.Client, pod)
 	})
 	It("should launch pod in non-flex instances", func() {
@@ -723,7 +724,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				v1.LabelInstanceCapabilityFlex: "false",
 			},
 		})
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		node := ExpectScheduled(ctx, env.Client, pod)
 		Expect(node.Labels).To(HaveKeyWithValue(v1.LabelInstanceCapabilityFlex, "false"))
 		Expect(node.Labels).ToNot(HaveKeyWithValue(corev1.LabelInstanceTypeStable, MatchRegexp("^.*flex.*")))
@@ -737,7 +738,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				Limits:   corev1.ResourceList{v1.ResourcePrivateIPv4Address: resource.MustParse("1")},
 			},
 		})
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		node := ExpectScheduled(ctx, env.Client, pod)
 		Expect(node.Labels).To(HaveKey(corev1.LabelInstanceTypeStable))
 		limits, ok := instancetype.Limits[node.Labels[corev1.LabelInstanceTypeStable]]
@@ -796,7 +797,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				Limits:   corev1.ResourceList{v1.ResourcePrivateIPv4Address: resource.MustParse("1")},
 			},
 		})
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		ExpectNotScheduled(ctx, env.Client, pod)
 	})
 	It("should launch instances for nvidia.com/gpu resource requests", func() {
@@ -824,7 +825,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				},
 			}),
 		}
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pods...)
 		for _, pod := range pods {
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(node.Labels).To(HaveKeyWithValue(corev1.LabelInstanceTypeStable, "p5.48xlarge"))
@@ -857,7 +858,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				},
 			}),
 		}
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pods...)
 		for _, pod := range pods {
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(node.Labels).To(HaveKeyWithValue(corev1.LabelInstanceTypeStable, "inf2.24xlarge"))
@@ -883,7 +884,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				},
 			}),
 		}
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pods...)
 		for _, pod := range pods {
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(node.Labels).To(HaveKeyWithValue(corev1.LabelInstanceTypeStable, "trn1.2xlarge"))
@@ -910,7 +911,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				},
 			}),
 		}
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pods...)
 		for _, pod := range pods {
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(node.Labels).To(HaveKeyWithValue(corev1.LabelInstanceTypeStable, "inf2.xlarge"))
@@ -941,7 +942,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				},
 			}),
 		}
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pods...)
 		nodes := sets.New[string]()
 		for _, pod := range pods {
 			node := ExpectScheduled(ctx, env.Client, pod)
@@ -957,7 +958,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				Requests: corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse("5000Gi")},
 			},
 		})
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		ExpectNotScheduled(ctx, env.Client, pod)
 	})
 	It("should launch instances w/ instance storage for ephemeral storage resource requests when disks are mounted for ephemeral-storage", func() {
@@ -968,7 +969,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				Requests: corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse("5000Gi")},
 			},
 		})
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		node := ExpectScheduled(ctx, env.Client, pod)
 		Expect(node.Labels[corev1.LabelInstanceTypeStable]).To(Equal("m6idn.32xlarge"))
 		Expect(*node.Status.Capacity.StorageEphemeral()).To(Equal(resource.MustParse("7600G")))
@@ -1157,7 +1158,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				Values:   []string{"test-zone-1a-local"},
 			}},
 		})
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+		ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 		ExpectScheduled(ctx, env.Client, pod)
 	})
 	Context("Overhead", func() {
@@ -2119,7 +2120,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			})
 
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
-			its, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			its, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).To(BeNil())
 
 			instanceTypes := map[string]*corecloudprovider.InstanceType{}
@@ -2188,13 +2189,13 @@ var _ = Describe("InstanceTypeProvider", func() {
 					},
 				}),
 			}
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pods...)
 			// it should've tried to pack them on a single inf2.24xlarge then hit an insufficient capacity error
 			for _, pod := range pods {
 				ExpectNotScheduled(ctx, env.Client, pod)
 			}
 			nodeNames := sets.New[string]()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pods...)
 			for _, pod := range pods {
 				node := ExpectScheduled(ctx, env.Client, pod)
 				Expect(node.Labels).To(HaveKeyWithValue(v1.LabelInstanceAcceleratorName, "inferentia2"))
@@ -2219,11 +2220,11 @@ var _ = Describe("InstanceTypeProvider", func() {
 				},
 			}}}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			// it should've tried to pack them in test-zone-1a on a g5.12xlarge then hit insufficient capacity, the next attempt will try test-zone-1b
 			ExpectNotScheduled(ctx, env.Client, pod)
 
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(node.Labels).To(SatisfyAll(
 				HaveKeyWithValue(corev1.LabelInstanceTypeStable, "g5.12xlarge"),
@@ -2251,11 +2252,11 @@ var _ = Describe("InstanceTypeProvider", func() {
 			}
 			// Provisions 2 m5.large instances since m5.xlarge was ICE'd
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pods...)
 			for _, pod := range pods {
 				ExpectNotScheduled(ctx, env.Client, pod)
 			}
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pods...)
 			for _, pod := range pods {
 				node := ExpectScheduled(ctx, env.Client, pod)
 				Expect(node.Labels[corev1.LabelInstanceTypeStable]).To(Equal("m5.large"))
@@ -2271,12 +2272,12 @@ var _ = Describe("InstanceTypeProvider", func() {
 					Limits:   corev1.ResourceList{v1.ResourceAWSNeuron: resource.MustParse("2")},
 				},
 			})
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectNotScheduled(ctx, env.Client, pod)
 			// capacity shortage is over - expire the item from the cache and try again
 			awsEnv.EC2API.InsufficientCapacityPools.Set([]fake.CapacityPool{})
 			awsEnv.UnavailableOfferingsCache.Delete("inf2.24xlarge", "test-zone-1a", karpv1.CapacityTypeOnDemand)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(node.Labels).To(HaveKeyWithValue(corev1.LabelInstanceTypeStable, "inf2.24xlarge"))
 		})
@@ -2297,11 +2298,11 @@ var _ = Describe("InstanceTypeProvider", func() {
 				},
 			}}}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			// it should've tried to pack them in test-zone-1a on a p5.48xlarge then hit insufficient capacity, the next attempt will try test-zone-1b
 			ExpectNotScheduled(ctx, env.Client, pod)
 
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(node.Labels).To(SatisfyAll(
 				HaveKeyWithValue(corev1.LabelInstanceTypeStable, "p5.48xlarge"),
@@ -2335,10 +2336,10 @@ var _ = Describe("InstanceTypeProvider", func() {
 			// Spot Unavailable
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectNotScheduled(ctx, env.Client, pod)
 			// include deprioritized instance types
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			// Fallback to OD
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(node.Labels).To(HaveKeyWithValue(karpv1.CapacityTypeLabelKey, karpv1.CapacityTypeOnDemand))
@@ -2366,7 +2367,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			for _, ct := range []string{karpv1.CapacityTypeOnDemand, karpv1.CapacityTypeSpot} {
 				for _, zone := range []string{"test-zone-1a", "test-zone-1b"} {
-					ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov,
+					ExpectProvisioned(ctx, env.Client, cloudProvider, prov,
 						coretest.UnschedulablePod(coretest.PodOptions{
 							ResourceRequirements: corev1.ResourceRequirements{
 								Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
@@ -2379,7 +2380,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				}
 			}
 
-			instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).To(BeNil())
 			instanceTypeNames := sets.New[string]()
 			for _, it := range instanceTypes {
@@ -2395,7 +2396,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			ExpectApplied(ctx, env.Client, nodeClass)
 
 			// Initial list of GetInstanceTypes
-			instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			m5InstanceType, ok := lo.Find(instanceTypes, func(it *corecloudprovider.InstanceType) bool {
@@ -2416,7 +2417,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 
 			// Mark spot m5.large instance in test-zone-1a as unavailable
 			awsEnv.UnavailableOfferingsCache.MarkUnavailable(ctx, ec2types.InstanceTypeM5Large, "test-zone-1a", karpv1.CapacityTypeSpot, map[string]string{"reason": "test"})
-			instanceTypes, err = cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err = test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 			m5InstanceType, ok = lo.Find(instanceTypes, func(it *corecloudprovider.InstanceType) bool {
 				return it.Name == string(ec2types.InstanceTypeM5Large)
@@ -2432,7 +2433,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			awsEnv.UnavailableOfferingsCache.MarkUnavailable(ctx, ec2types.InstanceTypeM5Large, "test-zone-1b", karpv1.CapacityTypeOnDemand, map[string]string{"reason": "test"})
 			awsEnv.UnavailableOfferingsCache.MarkUnavailable(ctx, ec2types.InstanceTypeM5Large, "test-zone-1c", karpv1.CapacityTypeOnDemand, map[string]string{"reason": "test"})
 
-			instanceTypes, err = cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err = test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 			m5InstanceType, ok = lo.Find(instanceTypes, func(it *corecloudprovider.InstanceType) bool {
 				return it.Name == string(ec2types.InstanceTypeM5Large)
@@ -2456,7 +2457,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			ExpectApplied(ctx, env.Client, nodeClass)
 
 			// Initial list of GetInstanceTypes
-			instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 			capacityTypes := sets.New[string]()
 			for _, it := range instanceTypes {
@@ -2472,7 +2473,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			awsEnv.UnavailableOfferingsCache.MarkCapacityTypeUnavailable(karpv1.CapacityTypeSpot)
 
 			// Initial list of GetInstanceTypes
-			instanceTypes, err = cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err = test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 			capacityTypes = sets.New[string]()
 			for _, it := range instanceTypes {
@@ -2487,7 +2488,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			ExpectApplied(ctx, env.Client, nodeClass)
 
 			// Initial list of GetInstanceTypes
-			instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 			zones := sets.New[string]()
 			for _, it := range instanceTypes {
@@ -2505,7 +2506,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			}
 
 			// Initial list of GetInstanceTypes
-			instanceTypes, err = cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err = test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 			zones = sets.New[string]()
 			for _, it := range instanceTypes {
@@ -2521,7 +2522,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 		It("should default to on-demand", func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(node.Labels).To(HaveKeyWithValue(karpv1.CapacityTypeLabelKey, karpv1.CapacityTypeOnDemand))
 		})
@@ -2530,7 +2531,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				{Key: karpv1.CapacityTypeLabelKey, Operator: corev1.NodeSelectorOpIn, Values: []string{karpv1.CapacityTypeSpot, karpv1.CapacityTypeOnDemand}}}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(node.Labels).To(HaveKeyWithValue(karpv1.CapacityTypeLabelKey, karpv1.CapacityTypeSpot))
 		})
@@ -2557,7 +2558,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			// Instance type with no zonal availability for spot shouldn't be scheduled
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectNotScheduled(ctx, env.Client, pod)
 		})
 		It("should succeed to launch spot instance when zonal availability exists", func() {
@@ -2582,7 +2583,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(node.Labels).To(HaveKeyWithValue(karpv1.NodePoolLabelKey, nodePool.Name))
 		})
@@ -2611,7 +2612,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(*node.Status.Capacity.StorageEphemeral()).To(Equal(resource.MustParse("20Gi")))
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically(">=", 1))
@@ -2625,7 +2626,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 		It("should default to EBS defaults when volumeSize is not defined in blockDeviceMappings for AL2 Root volume", func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(*node.Status.Capacity.StorageEphemeral()).To(Equal(resource.MustParse("20Gi")))
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically(">=", 1))
@@ -2640,7 +2641,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			nodeClass.Spec.AMISelectorTerms = []v1.AMISelectorTerm{{Alias: "al2023@latest"}}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(*node.Status.Capacity.StorageEphemeral()).To(Equal(resource.MustParse("20Gi")))
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically(">=", 1))
@@ -2656,7 +2657,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			nodeClass.Spec.BlockDeviceMappings[0].DeviceName = aws.String("/dev/xvdb")
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(*node.Status.Capacity.StorageEphemeral()).To(Equal(resource.MustParse("20Gi")))
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically(">=", 1))
@@ -2691,7 +2692,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				pod := coretest.UnschedulablePod(coretest.PodOptions{
 					PersistentVolumeClaims: lo.Map(pvcs, func(pvc *corev1.PersistentVolumeClaim, _ int) string { return pvc.Name }),
 				})
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				if schedulable {
 					ExpectScheduled(ctx, env.Client, pod)
 				} else {
@@ -2707,7 +2708,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 		It("should default metadata options on generated launch template", func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically(">=", 1))
 			awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -2726,7 +2727,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 			Expect(awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.Len()).To(BeNumerically(">=", 1))
 			awsEnv.EC2API.CreateLaunchTemplateBehavior.CalledWithInput.ForEach(func(ltInput *ec2.CreateLaunchTemplateInput) {
@@ -2742,7 +2743,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			ExpectApplied(ctx, env.Client, nodeClass)
 			// Test twice to ensure we get the same result for a cache miss and hit
 			for range 2 {
-				instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+				instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 				Expect(err).ToNot(HaveOccurred())
 				type instancePool struct {
 					instanceType string
@@ -2767,10 +2768,10 @@ var _ = Describe("InstanceTypeProvider", func() {
 	Context("Provider Cache", func() {
 		It("should return the same set of instance types from the cache when no changes are made", func() {
 			ExpectApplied(ctx, env.Client, nodeClass)
-			list1, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			list1, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
-			list2, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			list2, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 			ExpectSameInstanceTypeLists(list1, list2)
 		})
@@ -2799,7 +2800,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			}
 			ExpectApplied(ctx, env.Client, nodeClass)
 			// Adding the general set of to the instancetype into the cache
-			fullInstanceTypeResult, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			fullInstanceTypeResult, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).To(BeNil())
 
 			instanceTypeResults := [][]*corecloudprovider.InstanceType{fullInstanceTypeResult}
@@ -2878,7 +2879,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			ExpectApplied(ctx, env.Client, nodeClass)
 			nodePool.Spec.Template.Spec.NodeClassRef.Name = nodeClass.Name
 			// Adding the general set of to the instancetype into the cache
-			fullInstanceTypeResult, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			fullInstanceTypeResult, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).To(BeNil())
 
 			instanceTypeResults := [][]*corecloudprovider.InstanceType{fullInstanceTypeResult}
@@ -2901,12 +2902,12 @@ var _ = Describe("InstanceTypeProvider", func() {
 		It("updates to the instanceTypeInfo should result in a different set of instance types", func() {
 			ExpectApplied(ctx, env.Client, nodeClass)
 			// Initial list of GetInstanceTypes
-			list1, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			list1, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			// Update the instance types but don't change anything -- everything should remain cached
 			Expect(awsEnv.InstanceTypesProvider.UpdateInstanceTypes(ctx))
-			list2, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			list2, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 			ExpectSameInstanceTypeLists(list1, list2)
 
@@ -2918,19 +2919,19 @@ var _ = Describe("InstanceTypeProvider", func() {
 			})
 			Expect(awsEnv.InstanceTypesProvider.UpdateInstanceTypes(ctx))
 
-			list3, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			list3, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 			ExpectUniqueInstanceTypeLists(list2, list3)
 		})
 		It("updates to the instanceTypeOfferingInfo should result in a different set of instance types", func() {
 			ExpectApplied(ctx, env.Client, nodeClass)
 			// Initial list of GetInstanceTypes
-			list1, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			list1, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			// Update the instance types but don't change anything -- everything should remain cached
 			Expect(awsEnv.InstanceTypesProvider.UpdateInstanceTypeOfferings(ctx))
-			list2, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			list2, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 			ExpectSameInstanceTypeLists(list1, list2)
 
@@ -2949,18 +2950,18 @@ var _ = Describe("InstanceTypeProvider", func() {
 			)})
 			Expect(awsEnv.InstanceTypesProvider.UpdateInstanceTypeOfferings(ctx))
 
-			list3, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			list3, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 			ExpectUniqueInstanceTypeLists(list2, list3)
 		})
 		It("returning an ICE error only results in a cache miss for that instance type", func() {
 			ExpectApplied(ctx, env.Client, nodeClass)
 			// Initial list of GetInstanceTypes
-			list1, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			list1, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			awsEnv.UnavailableOfferingsCache.MarkUnavailable(ctx, "m5.xlarge", "test-zone-1a", karpv1.CapacityTypeSpot, map[string]string{"reason": "test"})
-			list2, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			list2, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			// Only the m5.xlarge instance type should cache miss
@@ -2984,11 +2985,11 @@ var _ = Describe("InstanceTypeProvider", func() {
 		It("returning an ICE error for capacity type results in a cache miss for every instance type", func() {
 			ExpectApplied(ctx, env.Client, nodeClass)
 			// Initial list of GetInstanceTypes
-			list1, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			list1, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			awsEnv.UnavailableOfferingsCache.MarkCapacityTypeUnavailable(karpv1.CapacityTypeSpot)
-			list2, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			list2, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			Expect(list2).To(HaveLen(len(list1)))
@@ -3005,7 +3006,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			for _, subnet := range test.GetSubnetsFromZone("test-zone-1a", nodeClass.ZoneInfo()) {
 				awsEnv.UnavailableOfferingsCache.MarkSubnetUnavailable(subnet)
 			}
-			list3, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			list3, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			Expect(list3).To(HaveLen(len(list2)))
@@ -3024,7 +3025,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 		It("Should use default tenancy when no requirement is given for tenancy", func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(node.Labels).To(HaveKeyWithValue(v1.LabelInstanceTenancy, string(ec2types.TenancyDefault)))
 		})
@@ -3041,7 +3042,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			pod := coretest.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(node.Labels).To(HaveKeyWithValue(v1.LabelInstanceTenancy, string(ec2types.TenancyDefault)))
 		})
@@ -3052,7 +3053,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				NodeSelector: map[string]string{v1.LabelInstanceTenancy: string(ec2types.TenancyDefault)},
 			})
 
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(node.Labels).To(HaveKeyWithValue(v1.LabelInstanceTenancy, string(ec2types.TenancyDefault)))
 		})
@@ -3063,7 +3064,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				NodeSelector: map[string]string{v1.LabelInstanceTenancy: string(ec2types.TenancyDedicated)},
 			})
 
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 			node := ExpectScheduled(ctx, env.Client, pod)
 			Expect(node.Labels).To(HaveKeyWithValue(v1.LabelInstanceTenancy, string(ec2types.TenancyDedicated)))
 		})
@@ -3083,7 +3084,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				pod := coretest.UnschedulablePod(coretest.PodOptions{
 					NodeSelector: map[string]string{v1.LabelInstanceTenancy: podTenancy},
 				})
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				ExpectProvisioned(ctx, env.Client, cloudProvider, prov, pod)
 				ExpectNotScheduled(ctx, env.Client, pod)
 			},
 			Entry("dedicated np", string(ec2types.TenancyDedicated), string(ec2types.TenancyDefault)),
@@ -3278,7 +3279,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 		ExpectApplied(ctx, env.Client, nodeClass)
 
 		// before zonal shift, all offerings should be available
-		instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 		m5InstanceType, ok := lo.Find(instanceTypes, func(it *corecloudprovider.InstanceType) bool {
 			return it.Name == string(ec2types.InstanceTypeM5Large)
@@ -3298,7 +3299,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 		Expect(awsEnv.ZonalShiftProvider.UpdateZonalShifts(ctx)).To(Succeed())
 
 		// after zonal shift, 2 offerings should be available
-		instanceTypes, err = cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err = test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 		m5InstanceType, ok = lo.Find(instanceTypes, func(it *corecloudprovider.InstanceType) bool {
 			return it.Name == string(ec2types.InstanceTypeM5Large)
@@ -3316,7 +3317,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			ZonalShifts: []arczonalshifttypes.ZonalShiftInResource{},
 		})
 		Expect(awsEnv.ZonalShiftProvider.UpdateZonalShifts(ctx)).To(Succeed())
-		instanceTypes, err = cloudProvider.GetInstanceTypes(ctx, nodePool)
+		instanceTypes, err = test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 		Expect(err).ToNot(HaveOccurred())
 		m5InstanceType, ok = lo.Find(instanceTypes, func(it *corecloudprovider.InstanceType) bool {
 			return it.Name == string(ec2types.InstanceTypeM5Large)
@@ -3378,8 +3379,11 @@ var _ = Describe("InstanceTypeProvider", func() {
 					nodeClass.Spec.AMISelectorTerms = []v1.AMISelectorTerm{{Alias: alias}}
 					nodeClass.Spec.AMIFamily = lo.ToPtr(AMIFamily)
 					ExpectApplied(ctx, env.Client, nodeClass)
+					// The instance type feed computed the offerings for the AMI family the BeforeEach applied, and the offering
+					// cache's key doesn't include the AMI family, so drop them.
+					awsEnv.OfferingCache.Flush()
 
-					instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+					instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 					Expect(err).ToNot(HaveOccurred())
 
 					a1InstanceType, found := lo.Find(instanceTypes, func(it *corecloudprovider.InstanceType) bool {
@@ -3589,12 +3593,14 @@ var _ = Describe("InstanceTypeProvider", func() {
 			overlay.StatusConditions().SetTrue(karpv1alpha1.ConditionTypeValidationSucceeded)
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass, overlay)
 
-			// Reset caches to force re-evaluation of offerings
+			// Reset caches to force re-evaluation of offerings, including those the instance type feed computed when the
+			// NodeClass was applied, before the overlay price lookup was enabled.
 			awsEnv.InstanceTypesProvider.Reset()
+			awsEnv.OfferingCache.Flush()
 			lo.Must0(awsEnv.InstanceTypesProvider.UpdateInstanceTypes(ctx))
 			lo.Must0(awsEnv.InstanceTypesProvider.UpdateInstanceTypeOfferings(ctx))
 
-			instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			// The preview instance type should now have available offerings because
@@ -3621,7 +3627,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			lo.Must0(awsEnv.InstanceTypesProvider.UpdateInstanceTypes(ctx))
 			lo.Must0(awsEnv.InstanceTypesProvider.UpdateInstanceTypeOfferings(ctx))
 
-			instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			// Without a NodeOverlay providing a price, the preview instance type
@@ -3662,7 +3668,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			lo.Must0(awsEnv.InstanceTypesProvider.UpdateInstanceTypes(ctx))
 			lo.Must0(awsEnv.InstanceTypesProvider.UpdateInstanceTypeOfferings(ctx))
 
-			instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
 
 			// Even with a NodeOverlay present, the feature gate being disabled means
@@ -4226,7 +4232,7 @@ func ExpectIdenticalInstanceTypes(instanceTypes ...*corecloudprovider.InstanceTy
 // vs the on-demand offering.
 func generateSpotPricing(cp *cloudprovider.CloudProvider, nodePool *karpv1.NodePool) *ec2.DescribeSpotPriceHistoryOutput {
 	rsp := &ec2.DescribeSpotPriceHistoryOutput{}
-	instanceTypes, err := cp.GetInstanceTypes(ctx, nodePool)
+	instanceTypes, err := test.InstanceTypes(ctx, env.Client, cp, nodePool)
 	awsEnv.InstanceTypesProvider.Reset()
 	Expect(err).To(Succeed())
 	t := fakeClock.Now()

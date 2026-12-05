@@ -74,7 +74,7 @@ var _ = BeforeEach(func() {
 	ctx = options.ToContext(ctx, test.Options())
 
 	// Fresh controller per spec so the previousShiftedZones transition state does not leak between tests.
-	controller = arczonalshift.NewController(env.Client, recorder, awsEnv.ZonalShiftProvider)
+	controller = arczonalshift.NewController(env.Overlay, recorder, awsEnv.ZonalShiftProvider)
 
 	// Subnets supply the zone name <-> zone ID mapping the controller uses to translate shifts (keyed by zone
 	// ID) into NodePool zone requirements (keyed by zone name).

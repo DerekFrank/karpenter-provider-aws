@@ -16,17 +16,18 @@ package test
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"time"
 
 	"github.com/patrickmn/go-cache"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	clock "k8s.io/utils/clock/testing"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
-	"sigs.k8s.io/karpenter/pkg/controllers/nodeoverlay"
 
 	"github.com/aws/karpenter-provider-aws/pkg/providers/arczonalshift"
 
@@ -62,9 +63,8 @@ func init() {
 
 type Environment struct {
 	// Mock
-	Clock             *clock.FakeClock
-	EventRecorder     *coretest.EventRecorder
-	InstanceTypeStore *nodeoverlay.InstanceTypeStore
+	Clock         *clock.FakeClock
+	EventRecorder *coretest.EventRecorder
 
 	// API
 	EC2API           *fake.EC2API
@@ -117,9 +117,9 @@ type Environment struct {
 }
 
 func NewEnvironment(ctx context.Context, env *coretest.Environment) *Environment {
+	overlayNodeClasses(ctx, env)
 	// Mock
 	clock := clock.NewFakeClock(time.Now())
-	store := nodeoverlay.NewInstanceTypeStore()
 
 	// API
 	ec2api := fake.NewEC2API()
@@ -223,9 +223,8 @@ func NewEnvironment(ctx context.Context, env *coretest.Environment) *Environment
 	)
 
 	return &Environment{
-		Clock:             clock,
-		EventRecorder:     eventRecorder,
-		InstanceTypeStore: store,
+		Clock:         clock,
+		EventRecorder: eventRecorder,
 
 		EC2API:           ec2api,
 		EKSAPI:           eksapi,
@@ -319,6 +318,26 @@ func (env *Environment) Reset() {
 	env.LaunchTemplateProvider.ClusterCIDR.Store(lo.ToPtr("10.100.0.0/16"))
 	env.LaunchTemplateProvider.KubeDNSIP = net.ParseIP("10.0.100.10")
 	env.LaunchTemplateProvider.ClusterEndpoint = "https://test-cluster"
+}
+
+// overlayNodeClasses overlays EC2NodeClasses on env's clients, as cluster.New does on the manager's, so that a suite
+// can build cluster state over env.Sources with expectations.NewClusterState, and returns once the overlay's informer
+// has synced. A suite whose API server doesn't serve EC2NodeClasses builds no cluster state, so it's left as it is.
+func overlayNodeClasses(ctx context.Context, env *coretest.Environment) {
+	if err := env.Overlay.Overlay(ctx, &v1.EC2NodeClass{}); err != nil {
+		if meta.IsNoMatchError(err) {
+			return
+		}
+		panic(fmt.Sprintf("overlaying EC2NodeClasses, %s", err))
+	}
+	src := lo.Must(env.Overlay.Source(&v1.EC2NodeClass{}))
+	for !src.HasSynced() {
+		select {
+		case <-ctx.Done():
+			panic("overlaying EC2NodeClasses, the informer didn't sync")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }
 
 func NodeInstanceIDFieldIndexer(ctx context.Context) func(ctrlcache.Cache) error {
