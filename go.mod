@@ -156,3 +156,8 @@ require (
 )
 
 replace github.com/google/cel-go v0.31.0 => cel.dev/cel-go v0.31.0
+
+replace sigs.k8s.io/karpenter => /tmp/core-6ce7ac01
+
+// Core's overlay relies on this fork: Delete writes the object that remains, held by a finalizer, back to its argument.
+replace sigs.k8s.io/controller-runtime => github.com/DerekFrank/controller-runtime v0.0.0-20261031000535-1b60e9f18b38
