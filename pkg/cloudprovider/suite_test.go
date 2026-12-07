@@ -1992,6 +1992,12 @@ var _ = Describe("CloudProvider", func() {
 			})
 			ExpectApplied(ctx, env.Client, nodePool2, nodeClass2)
 			ExpectObjectReconciled(ctx, env.Client, controller, nodeClass2)
+			// nodeClass2 was written with no subnets in its status, which the provider computes no instance types for, so
+			// the feed publishes its instance types only after the reconcile resolves its subnets.
+			Eventually(func(g Gomega) {
+				_, ok := cs.InstanceTypes.NodePool(nodePool2)
+				g.Expect(ok).To(BeTrue())
+			}).Should(Succeed())
 			podSubnet2 := coretest.UnschedulablePod(coretest.PodOptions{NodeSelector: map[string]string{karpv1.NodePoolLabelKey: nodePool2.Name}})
 			ExpectProvisioned(ctx, env.Client, cloudProvider, prov, podSubnet2)
 			ExpectScheduled(ctx, env.Client, podSubnet2)
