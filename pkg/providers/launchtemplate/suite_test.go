@@ -87,6 +87,10 @@ var awsEnv *test.Environment
 var fakeClock *clock.FakeClock
 var prov *provisioning.Provisioner
 var cs karpentercluster.State
+
+// feedCloudProvider is the provider the spec's instance type feed asks, whose SetContext a spec that changes the options
+// in its ctx calls.
+var feedCloudProvider *test.ReportingCloudProvider
 var cloudProvider *cloudprovider.CloudProvider
 var recorder events.Recorder
 
@@ -127,7 +131,8 @@ var _ = BeforeEach(func() {
 
 // buildClusterState builds the spec's cs, and prov over it.
 func buildClusterState() {
-	cs = NewClusterState(ctx, env, test.NewReportingCloudProvider(func() context.Context { return ctx }, env.Client, cloudProvider))
+	feedCloudProvider = test.NewReportingCloudProvider(ctx, env.Client, cloudProvider)
+	cs = NewClusterState(ctx, env, feedCloudProvider)
 	prov = newProvisioner(cs)
 }
 
@@ -1104,6 +1109,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 				VMMemoryOverheadPercent: lo.ToPtr[float64](0),
 			}))
+			feedCloudProvider.SetContext(ctx)
 
 			nodeClass.Spec.AMISelectorTerms = []v1.AMISelectorTerm{{Alias: "al2@latest"}}
 			nodeClass.Spec.Kubelet = v1.KubeletConfiguration{}
@@ -1158,6 +1164,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 				VMMemoryOverheadPercent: lo.ToPtr[float64](0),
 			}))
+			feedCloudProvider.SetContext(ctx)
 
 			nodeClass.Spec.AMISelectorTerms = []v1.AMISelectorTerm{{Alias: "bottlerocket@latest"}}
 			kc := &v1.ParsedKubeletConfig{}
@@ -1187,6 +1194,7 @@ var _ = Describe("LaunchTemplate Provider", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 				VMMemoryOverheadPercent: lo.ToPtr[float64](0),
 			}))
+			feedCloudProvider.SetContext(ctx)
 
 			nodeClass.Spec.AMISelectorTerms = []v1.AMISelectorTerm{{Alias: "bottlerocket@latest"}}
 			kc := &v1.ParsedKubeletConfig{MaxPods: lo.ToPtr(intstr.FromInt32(110))}
@@ -1812,6 +1820,7 @@ eviction-max-pod-grace-period = 10
 				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 					FeatureGates: test.FeatureGates{NodeClassCEL: lo.ToPtr(true)},
 				}))
+				feedCloudProvider.SetContext(ctx)
 				// min(110, 20 * 2) resolves to 40 independent of instance type, so the assertion is
 				// deterministic across whichever instance types get launch templates.
 				nodeClass.Spec.Kubelet = test.MustMakeKubeletConfiguration(map[string]interface{}{
@@ -1840,6 +1849,7 @@ eviction-max-pod-grace-period = 10
 				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 					FeatureGates: test.FeatureGates{NodeClassCEL: lo.ToPtr(true)},
 				}))
+				feedCloudProvider.SetContext(ctx)
 				nodeClass.Spec.AMISelectorTerms = []v1.AMISelectorTerm{{Alias: "al2023@latest"}}
 				// m5.large: 2 vCPUs, 8192 MiB. cpu -> 60m (10m multiple), memory -> 8192/100 = 81 -> 96Mi.
 				nodeClass.Spec.Kubelet = test.MustMakeKubeletConfiguration(map[string]interface{}{
@@ -1889,6 +1899,7 @@ eviction-max-pod-grace-period = 10
 				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 					FeatureGates: test.FeatureGates{NodeClassCEL: lo.ToPtr(true)},
 				}))
+				feedCloudProvider.SetContext(ctx)
 				nodeClass.Spec.AMISelectorTerms = []v1.AMISelectorTerm{{Alias: "al2023@latest"}}
 				// m5.large: 2 vCPUs, 8192 MiB. cpu -> 60m (10m multiple), memory -> 8192/100 = 81 -> 96Mi.
 				nodeClass.Spec.Kubelet = test.MustMakeKubeletConfiguration(map[string]interface{}{
@@ -1938,6 +1949,7 @@ eviction-max-pod-grace-period = 10
 				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 					FeatureGates: test.FeatureGates{NodeClassCEL: lo.ToPtr(true)},
 				}))
+				feedCloudProvider.SetContext(ctx)
 				nodeClass.Spec.AMISelectorTerms = []v1.AMISelectorTerm{{Alias: "al2023@latest"}}
 				// m5.large: 2 vCPUs, 8192 MiB. maxPods min(110, 20*2) -> 40 (instance-type independent);
 				// cpu vcpus*30 -> 60m (10m multiple); memory memory_mib/100 = 81 -> 96Mi.
@@ -1983,6 +1995,7 @@ eviction-max-pod-grace-period = 10
 				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 					FeatureGates: test.FeatureGates{NodeClassCEL: lo.ToPtr(false)},
 				}))
+				feedCloudProvider.SetContext(ctx)
 				nodeClass.Spec.Kubelet = test.MustMakeKubeletConfiguration(v1.ParsedKubeletConfig{
 					KubeReserved: map[string]string{
 						string(corev1.ResourceCPU):    "100m",
@@ -2406,6 +2419,7 @@ eviction-max-pod-grace-period = 10
 					ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 						FeatureGates: test.FeatureGates{NodeClassCEL: lo.ToPtr(true)},
 					}))
+					feedCloudProvider.SetContext(ctx)
 					// min(110, 20 * 2) resolves to 40 regardless of instance type, so the count is deterministic.
 					nodeClass.Spec.Kubelet = v1.KubeletConfiguration{"maxPods": v1.JSONValue("min(110, 20 * 2)")}
 					ExpectApplied(ctx, env.Client, nodePool, nodeClass)
@@ -3434,6 +3448,7 @@ eviction-max-pod-grace-period = 10
 					ReservedCapacity: lo.ToPtr(true),
 				},
 			}))
+			feedCloudProvider.SetContext(ctx)
 			nodeClass.Spec.EnclaveOptions = &v1.EnclaveOptions{Enabled: true}
 			nodePool.Spec.Template.Labels[devicePluginLabel] = "enabled"
 			nodeOverlay := coretest.NodeOverlay(karpv1alpha1.NodeOverlay{
@@ -3464,7 +3479,7 @@ eviction-max-pod-grace-period = 10
 			})
 
 			// Cluster state reads the NodeOverlay feature gate as it's built.
-			overlaidCluster := NewClusterState(ctx, env, test.NewReportingCloudProvider(func() context.Context { return ctx }, env.Client, cloudProvider))
+			overlaidCluster := NewClusterState(ctx, env, test.NewReportingCloudProvider(ctx, env.Client, cloudProvider))
 			ExpectApplied(ctx, env.Client, nodeClass, nodePool, nodeOverlay)
 			nodeOverlayController := nodeoverlay.NewController(awsEnv.Clock, env.Overlay, overlaidCluster.NodeOverlays, overlaidCluster.NodePools,
 				overlaidCluster.NodeClasses, overlaidCluster.InstanceTypes, overlaidCluster.Adjustments)

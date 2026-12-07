@@ -86,6 +86,10 @@ var awsEnv *test.Environment
 var prov *provisioning.Provisioner
 var cloudProvider *cloudprovider.CloudProvider
 var cs karpentercluster.State
+
+// feedCloudProvider is the provider the spec's instance type feed asks, whose SetContext a spec that changes the options
+// in its ctx calls.
+var feedCloudProvider *test.ReportingCloudProvider
 var fakeClock *clock.FakeClock
 var recorder events.Recorder
 var testCABundle = lo.ToPtr("test-ca-bundle")
@@ -122,7 +126,8 @@ var _ = BeforeEach(func() {
 	ctx = options.ToContext(ctx, test.Options())
 
 	awsEnv.Reset()
-	cs = NewClusterState(ctx, env, test.NewReportingCloudProvider(func() context.Context { return ctx }, env.Client, cloudProvider))
+	feedCloudProvider = test.NewReportingCloudProvider(ctx, env.Client, cloudProvider)
+	cs = NewClusterState(ctx, env, feedCloudProvider)
 	prov = provisioning.NewProvisioner(env.Overlay, recorder, cloudProvider, cs.NodeClaims, cs.Nodes, cs.Pods, cs.Cluster, cs.PodsByNode, cs.PodsByDaemonSet, cs.DaemonSets,
 		cs.InstanceTypes, cs.NodeClasses, cs.NodePools, cs.CapacityQuotas, fakeClock, deviceallocation.NewController(env.Overlay),
 		virtualpods.NewVirtualPodCache(env.Overlay), prediction.NewStore(env.Overlay), cs.Nomination, cs.BufferPods, cs.PodScheduling)
@@ -642,9 +647,11 @@ var _ = Describe("CloudProvider", func() {
 				DRANVIDIAGPU: lo.ToPtr(true),
 				DRAEFA:       lo.ToPtr(true),
 			}}))
+			feedCloudProvider.SetContext(ctx)
 		})
 		It("should populate DynamicResources from every DRA driver that applies", func() {
 			ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{IgnoreDRARequests: lo.ToPtr(false)}))
+			feedCloudProvider.SetContext(ctx)
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
@@ -693,6 +700,7 @@ var _ = Describe("CloudProvider", func() {
 		})
 		It("should publish one unscoped set per driver, in NVIDIA then EFA order", func() {
 			ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{IgnoreDRARequests: lo.ToPtr(false)}))
+			feedCloudProvider.SetContext(ctx)
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
@@ -731,6 +739,7 @@ var _ = Describe("CloudProvider", func() {
 		})
 		It("should publish no counter sets, since MIG partitions are out of scope", func() {
 			ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{IgnoreDRARequests: lo.ToPtr(false)}))
+			feedCloudProvider.SetContext(ctx)
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
@@ -745,6 +754,7 @@ var _ = Describe("CloudProvider", func() {
 		})
 		It("should mark GPUs shareable from the consumable capacity annotation", func() {
 			ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{IgnoreDRARequests: lo.ToPtr(false)}))
+			feedCloudProvider.SetContext(ctx)
 			nodeClass.Annotations = lo.Assign(nodeClass.Annotations, map[string]string{
 				v1.AnnotationNVIDIAConsumableCapacity: "4",
 			})
@@ -768,6 +778,7 @@ var _ = Describe("CloudProvider", func() {
 			// The nodeclass validation reconciler rejects the value and blocks launch, so this only has to
 			// avoid over-packing in the meantime: no sharing, rather than a guess at the driver's mode.
 			ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{IgnoreDRARequests: lo.ToPtr(false)}))
+			feedCloudProvider.SetContext(ctx)
 			nodeClass.Annotations = lo.Assign(nodeClass.Annotations, map[string]string{
 				v1.AnnotationNVIDIAConsumableCapacity: "sometimes",
 			})
@@ -795,6 +806,7 @@ var _ = Describe("CloudProvider", func() {
 			// List ever hands back a shared or forward-copied struct, in-place writes start leaking and
 			// this fails here rather than in a user's scheduling decision.
 			ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{IgnoreDRARequests: lo.ToPtr(false)}))
+			feedCloudProvider.SetContext(ctx)
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			plain, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
@@ -840,6 +852,7 @@ var _ = Describe("CloudProvider", func() {
 		It("should only populate NVIDIA templates when only the DRANVIDIAGPU gate is enabled", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{DRANVIDIAGPU: lo.ToPtr(true)}}))
 			ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{IgnoreDRARequests: lo.ToPtr(false)}))
+			feedCloudProvider.SetContext(ctx)
 			drivers := driversByInstanceType()
 			// g6.12xlarge carries both GPU and EFA metadata, so it's the type that tells the gates apart.
 			Expect(drivers["g6.12xlarge"]).To(ConsistOf(nvidiadra.DriverName))
@@ -850,6 +863,7 @@ var _ = Describe("CloudProvider", func() {
 		It("should only populate dra.net templates when only the DRAEFA gate is enabled", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{DRAEFA: lo.ToPtr(true)}}))
 			ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{IgnoreDRARequests: lo.ToPtr(false)}))
+			feedCloudProvider.SetContext(ctx)
 			drivers := driversByInstanceType()
 			Expect(drivers["g6.12xlarge"]).To(ConsistOf(efadra.DriverName))
 			for name, d := range drivers {
@@ -868,6 +882,7 @@ var _ = Describe("CloudProvider", func() {
 				DRAEFA:       lo.ToPtr(false),
 			}}))
 			ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{IgnoreDRARequests: lo.ToPtr(false)}))
+			feedCloudProvider.SetContext(ctx)
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())
@@ -878,6 +893,7 @@ var _ = Describe("CloudProvider", func() {
 		})
 		It("should not populate DynamicResources when DRA requests are ignored", func() {
 			ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{IgnoreDRARequests: lo.ToPtr(true)}))
+			feedCloudProvider.SetContext(ctx)
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 			instanceTypes, err := test.InstanceTypes(ctx, env.Client, cloudProvider, nodePool)
 			Expect(err).ToNot(HaveOccurred())

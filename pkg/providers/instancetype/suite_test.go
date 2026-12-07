@@ -85,6 +85,10 @@ var awsEnv *test.Environment
 var fakeClock *clock.FakeClock
 var prov *provisioning.Provisioner
 var cs karpentercluster.State
+
+// feedCloudProvider is the provider the spec's instance type feed asks, whose SetContext a spec that changes the options
+// in its ctx calls.
+var feedCloudProvider *test.ReportingCloudProvider
 var cloudProvider *cloudprovider.CloudProvider
 
 func TestAWS(t *testing.T) {
@@ -111,7 +115,8 @@ var _ = BeforeEach(func() {
 	ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{FeatureGates: coretest.FeatureGates{ReservedCapacity: lo.ToPtr(true)}}))
 	ctx = options.ToContext(ctx, test.Options())
 	awsEnv.Reset()
-	cs = NewClusterState(ctx, env, test.NewReportingCloudProvider(func() context.Context { return ctx }, env.Client, cloudProvider))
+	feedCloudProvider = test.NewReportingCloudProvider(ctx, env.Client, cloudProvider)
+	cs = NewClusterState(ctx, env, feedCloudProvider)
 	prov = provisioning.NewProvisioner(env.Overlay, events.NewRecorder(&record.FakeRecorder{}), cloudProvider, cs.NodeClaims, cs.Nodes, cs.Pods, cs.Cluster,
 		cs.PodsByNode, cs.PodsByDaemonSet, cs.DaemonSets, cs.InstanceTypes, cs.NodeClasses, cs.NodePools, cs.CapacityQuotas, fakeClock, deviceallocation.NewController(env.Overlay),
 		virtualpods.NewVirtualPodCache(env.Overlay), prediction.NewStore(env.Overlay), cs.Nomination, cs.BufferPods, cs.PodScheduling)
@@ -1167,6 +1172,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 				ClusterName: lo.ToPtr("karpenter-cluster"),
 			}))
+			feedCloudProvider.SetContext(ctx)
 
 			var ok bool
 			instanceInfo, err := awsEnv.EC2API.DescribeInstanceTypes(ctx, &ec2.DescribeInstanceTypesInput{})
@@ -1298,6 +1304,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 					VMMemoryOverheadPercent: lo.ToPtr[float64](0),
 				}))
+				feedCloudProvider.SetContext(ctx)
 			})
 			Context("Eviction Hard", func() {
 				It("should override eviction threshold when specified as a quantity", func() {
@@ -1858,6 +1865,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 					ReservedENIs: lo.ToPtr(1),
 				}))
+				feedCloudProvider.SetContext(ctx)
 				instanceInfo, err := awsEnv.EC2API.DescribeInstanceTypes(ctx, &ec2.DescribeInstanceTypesInput{})
 				Expect(err).To(BeNil())
 				t3Large, ok := lo.Find(instanceInfo.InstanceTypes, func(info ec2types.InstanceTypeInfo) bool {
@@ -1907,6 +1915,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 				ReservedENIs: lo.ToPtr(1_000_000),
 			}))
+			feedCloudProvider.SetContext(ctx)
 
 			instanceInfo, err := awsEnv.EC2API.DescribeInstanceTypes(ctx, &ec2.DescribeInstanceTypesInput{})
 			Expect(err).To(BeNil())
@@ -3577,6 +3586,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 					ReservedCapacity: lo.ToPtr(true),
 				},
 			}))
+			feedCloudProvider.SetContext(ctx)
 
 			// Create a NodeOverlay that assigns a price to the preview instance type
 			overlay := &karpv1alpha1.NodeOverlay{
@@ -3619,6 +3629,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 					ReservedCapacity: lo.ToPtr(true),
 				},
 			}))
+			feedCloudProvider.SetContext(ctx)
 
 			ExpectApplied(ctx, env.Client, nodePool, nodeClass)
 
@@ -3648,6 +3659,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 					ReservedCapacity: lo.ToPtr(true),
 				},
 			}))
+			feedCloudProvider.SetContext(ctx)
 
 			// Create a NodeOverlay with a price, but the feature gate is off
 			overlay := &karpv1alpha1.NodeOverlay{
@@ -4035,6 +4047,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 					FeatureGates: test.FeatureGates{NodeClassCEL: lo.ToPtr(true)},
 				}))
+				feedCloudProvider.SetContext(ctx)
 				nodeClass.Spec.Kubelet = test.MustMakeKubeletConfiguration(map[string]interface{}{"maxPods": maxPods})
 				Expect(awsEnv.InstanceTypesProvider.UpdateInstanceTypes(ctx)).To(Succeed())
 				Expect(awsEnv.InstanceTypesProvider.UpdateInstanceTypeOfferings(ctx)).To(Succeed())
@@ -4052,6 +4065,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 				FeatureGates: test.FeatureGates{NodeClassCEL: lo.ToPtr(true)},
 			}))
+			feedCloudProvider.SetContext(ctx)
 			nodeClass.Spec.Kubelet = test.MustMakeKubeletConfiguration(map[string]interface{}{"maxPods": "min(110, vcpus * 8)"})
 			Expect(awsEnv.InstanceTypesProvider.UpdateInstanceTypes(ctx)).To(Succeed())
 			Expect(awsEnv.InstanceTypesProvider.UpdateInstanceTypeOfferings(ctx)).To(Succeed())
@@ -4073,6 +4087,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 				FeatureGates: test.FeatureGates{NodeClassCEL: lo.ToPtr(false)},
 			}))
+			feedCloudProvider.SetContext(ctx)
 			// This expression would evaluate to 7; a gate-off resolution must yield t3.large's default of 35.
 			nodeClass.Spec.Kubelet = test.MustMakeKubeletConfiguration(map[string]interface{}{"maxPods": "7"})
 			Expect(awsEnv.InstanceTypesProvider.UpdateInstanceTypes(ctx)).To(Succeed())
@@ -4094,6 +4109,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 				FeatureGates: test.FeatureGates{NodeClassCEL: lo.ToPtr(true)},
 			}))
+			feedCloudProvider.SetContext(ctx)
 			nodeClass.Spec.Kubelet = test.MustMakeKubeletConfiguration(map[string]interface{}{
 				"kubeReserved": map[string]string{
 					// m5.large has 2 vCPUs and 8192 MiB: cpu -> 60m (already a 10m multiple), memory ->
@@ -4125,6 +4141,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 				FeatureGates: test.FeatureGates{NodeClassCEL: lo.ToPtr(true)},
 			}))
+			feedCloudProvider.SetContext(ctx)
 			// m5.large has 2 vCPUs, so maxPods resolves to min(110, 16) = 16. kubeReserved memory is then
 			// max_pods * 11 = 176 (already a 16Mi multiple). Were max_pods the AMI-family default rather than
 			// the resolved 16, the reserved memory would differ, so 176Mi proves the resolved value was used.
@@ -4150,6 +4167,7 @@ var _ = Describe("InstanceTypeProvider", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 				FeatureGates: test.FeatureGates{NodeClassCEL: lo.ToPtr(true)},
 			}))
+			feedCloudProvider.SetContext(ctx)
 			nodeClass.Spec.Kubelet = test.MustMakeKubeletConfiguration(map[string]interface{}{
 				// m5.large has 2 vCPUs and 8192 MiB: cpu -> 60m (already a 10m multiple), memory ->
 				// 8192/100 = 81, rounded up to the next 16Mi -> 96Mi.

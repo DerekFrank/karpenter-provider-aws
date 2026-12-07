@@ -42,28 +42,56 @@ import (
 //     unavailable or a price refresh, returns once the feed publishes it, so a spec that changes the provider's state and
 //     then provisions schedules against the change, as it did when the provisioner asked the provider itself.
 //
-// It also computes the instance types with the options of the spec's ctx as it is when the feed asks, rather than of
-// the ctx the cluster state was built with, as the provisioner did when it asked the provider itself: a spec that
-// enables a feature gate and then writes its NodeClass has the instance types computed with the gate.
+// It also computes the instance types with the options of the ctx SetContext last set, rather than of the ctx the feed
+// asks with, as the provisioner did when it asked the provider itself with the spec's ctx: a spec that enables a feature
+// gate sets the ctx it enables it in, and has the instance types computed with the gate.
 type ReportingCloudProvider struct {
 	corecloudprovider.CloudProvider
 
-	ctx        func() context.Context
 	kubeClient client.Client
 
-	mu     sync.Mutex
+	mu sync.Mutex
+	// ctx carries the options the instance types are computed with.
+	ctx    context.Context
 	awaits map[*func(string) func()]struct{}
+	// queues are the feed's, keyed by a token of each Start of InstanceTypeChanges, since a queue needn't be comparable.
+	queues map[*int]workqueue.TypedRateLimitingInterface[reconcile.Request]
 }
 
-// NewReportingCloudProvider wraps cloudProvider for a spec, whose ctx, as ctx returns it, carries the options its
-// instance types read.
-func NewReportingCloudProvider(ctx func() context.Context, kubeClient client.Client, cloudProvider corecloudprovider.CloudProvider) *ReportingCloudProvider {
-	return &ReportingCloudProvider{CloudProvider: cloudProvider, ctx: ctx, kubeClient: kubeClient, awaits: map[*func(string) func()]struct{}{}}
+// NewReportingCloudProvider wraps cloudProvider for a spec, whose ctx carries the options its instance types are
+// computed with until SetContext sets another.
+func NewReportingCloudProvider(ctx context.Context, kubeClient client.Client, cloudProvider corecloudprovider.CloudProvider) *ReportingCloudProvider {
+	return &ReportingCloudProvider{
+		CloudProvider: cloudProvider,
+		kubeClient:    kubeClient,
+		ctx:           ctx,
+		awaits:        map[*func(string) func()]struct{}{},
+		queues:        map[*int]workqueue.TypedRateLimitingInterface[reconcile.Request]{},
+	}
+}
+
+// SetContext sets the ctx whose options the instance types are computed with, and emits every EC2NodeClass on
+// InstanceTypeChanges. It returns once the feed has published the change.
+func (c *ReportingCloudProvider) SetContext(ctx context.Context) {
+	c.mu.Lock()
+	c.ctx = ctx
+	queues := lo.Values(c.queues)
+	c.mu.Unlock()
+	for _, queue := range queues {
+		awaitingQueue{TypedRateLimitingInterface: queue, provider: c}.Add(reconcile.Request{})
+	}
+}
+
+// context returns the ctx SetContext last set.
+func (c *ReportingCloudProvider) context() context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ctx
 }
 
 // Reports returns whether the provider reports a set of instance types for the EC2NodeClass named name at generation.
 func (c *ReportingCloudProvider) Reports(name string, generation int64) bool {
-	ctx := c.ctx()
+	ctx := c.context()
 	nodeClass := &v1.EC2NodeClass{}
 	if err := c.kubeClient.Get(ctx, types.NamespacedName{Name: name}, nodeClass); err != nil || nodeClass.Generation != generation {
 		return false
@@ -72,9 +100,9 @@ func (c *ReportingCloudProvider) Reports(name string, generation int64) bool {
 	return err == nil && set.ObservedGeneration == generation
 }
 
-// InstanceTypes is the provider's, computed with the options of the spec's ctx.
+// InstanceTypes is the provider's, computed with the options of the ctx SetContext last set.
 func (c *ReportingCloudProvider) InstanceTypes(ctx context.Context, nodeClass client.Object) (corecloudprovider.InstanceTypeSet, error) {
-	current := c.ctx()
+	current := c.context()
 	ctx = coreoptions.ToContext(ctx, coreoptions.FromContext(current))
 	ctx = options.ToContext(ctx, options.FromContext(current))
 	return c.CloudProvider.InstanceTypes(ctx, nodeClass)
@@ -97,6 +125,15 @@ func (c *ReportingCloudProvider) AwaitInstanceTypeChanges(await func(name string
 func (c *ReportingCloudProvider) InstanceTypeChanges() source.TypedSource[reconcile.Request] {
 	changes := c.CloudProvider.InstanceTypeChanges()
 	return source.Func(func(ctx context.Context, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
+		token := new(int)
+		c.mu.Lock()
+		c.queues[token] = queue
+		c.mu.Unlock()
+		context.AfterFunc(ctx, func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			delete(c.queues, token)
+		})
 		return changes.Start(ctx, awaitingQueue{TypedRateLimitingInterface: queue, provider: c})
 	})
 }
