@@ -123,7 +123,7 @@ var _ = BeforeEach(func() {
 
 	awsEnv.Reset()
 	cs = NewClusterState(ctx, env, test.NewReportingCloudProvider(func() context.Context { return ctx }, env.Client, cloudProvider))
-	prov = provisioning.NewProvisioner(env.Overlay, recorder, cloudProvider, cs.NodeClaims, cs.Nodes, cs.Pods, cs.Cluster, cs.PodsByNode, cs.PodsByDaemonSet,
+	prov = provisioning.NewProvisioner(env.Overlay, recorder, cloudProvider, cs.NodeClaims, cs.Nodes, cs.Pods, cs.Cluster, cs.PodsByNode, cs.PodsByDaemonSet, cs.DaemonSets,
 		cs.InstanceTypes, cs.NodeClasses, cs.NodePools, cs.CapacityQuotas, fakeClock, deviceallocation.NewController(env.Overlay),
 		virtualpods.NewVirtualPodCache(env.Overlay), prediction.NewStore(env.Overlay), cs.Nomination, cs.BufferPods, cs.PodScheduling)
 })
